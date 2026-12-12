@@ -1,4 +1,5 @@
 #include "panic.h"
+#include "acpi.h"
 #include "console.h"
 #include "vga.h"
 #include "gfx.h"
@@ -82,6 +83,13 @@ void reboot(void)
     kputs("\nrebooting...\n");
     irq_disable();
 
+    /* Firmware reset register (FADT) when the tables provide one. */
+    if (acpi_reboot()) {
+        for (volatile int i = 0; i < 1000000; i++) {
+            cpu_relax();
+        }
+    }
+
     while (inb(0x64) & 0x02) {
         cpu_relax();
     }
@@ -96,9 +104,10 @@ void reboot(void)
 
 void poweroff(void)
 {
-    kputs("\npowering off (QEMU isa-debug-exit)...\n");
+    kputs("\npowering off (ACPI S5, QEMU isa-debug-exit fallback)...\n");
     irq_disable();
-    outw(0xF4, 0x10);
+    acpi_shutdown();                /* real S5 on hardware, legacy ports otherwise */
+    outw(0xF4, 0x10);               /* QEMU isa-debug-exit when present */
     for (volatile int i = 0; i < 1000000; i++) {
         cpu_relax();
     }

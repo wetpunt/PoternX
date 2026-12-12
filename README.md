@@ -98,6 +98,12 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   ring-3 execution on a 10 ms round-robin slice by swapping the interrupt
   frame; syscalls are never interrupted mid-flight, so restartable
   blocking syscalls keep working unchanged.
+- **ACPI poweroff (main, after 1.3).** The kernel scans for the RSDP (EBDA
+  and the BIOS window), walks RSDT/XSDT to the FADT and takes the PM1
+  control blocks plus the `\_S5` sleep types from the DSDT, so `poweroff`
+  performs a real S5 transition on hardware; `reboot` uses the FADT reset
+  register when present. QEMU port writes and `isa-debug-exit` remain as
+  fallbacks.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -111,7 +117,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   and a v2 snapshot is migrated automatically.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 111 checks, 0 failures, and
+- **Verified offline.** `make test` reports 112 checks, 0 failures, and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -501,8 +507,9 @@ dynamic linker, no signals and no preemptive scheduling.
   `objcopy -O binary` alone loses `.bss`, which is why the bootloader is given
   that number separately.
 - QEMU must use `-machine pc` so the legacy ATA ports at `0x1F0` exist.
-- `poweroff` writes to the `isa-debug-exit` device (`0xF4`); on real hardware
-  it falls back to halting.
+- `poweroff` performs an ACPI S5 transition via the FADT PM1 control blocks
+  (found through the RSDP scan); the QEMU legacy ports and the
+  `isa-debug-exit` device (`0xF4`) are fallbacks, then it halts.
 - `stage2.asm` has optional serial tracing: build it with `-D POT_DEBUG` to see
   the VBE mode scan and the page-table setup on COM1.
 

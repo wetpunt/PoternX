@@ -1,4 +1,5 @@
 #include "types.h"
+#include "acpi.h"
 #include "bootinfo.h"
 #include "console.h"
 #include "gfx.h"
@@ -90,6 +91,8 @@ void kmain(pot_bootinfo_t *bi)
         cr0 |= 1ULL << 16;
         __asm__ volatile("mov %0, %%cr0" ::"r"(cr0) : "memory");
     }
+
+    acpi_init();
 
     pic_remap();
     pit_init();

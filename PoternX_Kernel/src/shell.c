@@ -79,7 +79,7 @@ static void cmd_help(void)
     kputs("  crash             deliberately page-fault\n");
     kputs("  reboot            reboot the machine\n");
     kputs("  halt              halt the CPU\n");
-    kputs("  poweroff / quit   exit QEMU (isa-debug-exit)\n");
+    kputs("  poweroff / quit   ACPI S5 poweroff\n");
 }
 
 static void cmd_about(void)
