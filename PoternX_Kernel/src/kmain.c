@@ -82,6 +82,15 @@ void kmain(pot_bootinfo_t *bi)
     idt_init();
     ok("IDT loaded (32 exceptions, 16 IRQs)");
 
+    /* CR0.WP: ring-0 writes must respect read-only user pages so the
+     * copy-on-write fork fault path also covers kernel copy_to_user. */
+    {
+        u64 cr0;
+        __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+        cr0 |= 1ULL << 16;
+        __asm__ volatile("mov %0, %%cr0" ::"r"(cr0) : "memory");
+    }
+
     pic_remap();
     pit_init();
     keyboard_init();

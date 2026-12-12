@@ -158,9 +158,17 @@ static const char *exception_name(u64 vector)
     return vector < 32 ? names[vector] : "unknown";
 }
 
+extern int poternx_user_fault(u64 cr2, u64 error);
+
 static void exception_handler(regs_t *regs)
 {
     u64 cr2 = read_cr2();
+
+    /* COW window faults (and ring-3 SIGSEGV delivery) are resolved by
+     * userland.c; returning retries the faulting instruction. */
+    if (regs->vector == 14 && poternx_user_fault(cr2, regs->error)) {
+        return;
+    }
 
     kprintf_colored(VGA_LIGHT_RED, "\n*** CPU EXCEPTION %llu: %s ***\n",
                     regs->vector, exception_name(regs->vector));

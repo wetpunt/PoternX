@@ -133,17 +133,21 @@ void _start(void)
     if (got != pid || status_code(st) != 0) fail("wait exec");
     uputs("exec: child ran hello\n");
 
-    /* The user window is copied on fork, so parent state survives. */
+    /* The user window is shared copy-on-write on fork: the child sees
+     * the fork-time value and its own writes stay private, and a parent
+     * write after the fork is invisible to the child. */
     pid = ufork();
     if (pid < 0) fail("fork cow");
     if (pid == 0) {
         if (ugetpid() == 1) uexit(5);
+        if (g_value != 5) uexit(6);     /* fork-time snapshot */
         g_value = 99;
         uexit(g_value);
     }
+    g_value = 77;                       /* parent write after fork */
     got = uwait4(pid, &st);
     if (got != pid || status_code(st) != 99) fail("cow child");
-    if (g_value != 5) fail("cow parent");
+    if (g_value != 77) fail("cow parent");
     uputs("fork: private address window\n");
 
     /* Sockets survive fork: the child sees the same local port on the
@@ -350,6 +354,19 @@ void _start(void)
             fail("read after EINTR");
         }
         uputs("signals: blocked read EINTR ok\n");
+    }
+
+    /* A wild ring-3 fault kills by SIGSEGV instead of panicking. */
+    {
+        pid = ufork();
+        if (pid < 0) fail("fork segv child");
+        if (pid == 0) {
+            *(volatile char *)0 = 1;
+            uexit(0);                   /* only if the fault was forgiven */
+        }
+        got = uwait4(pid, &st);
+        if (got != pid || (st & 0x7f) != 11) fail("segv death status");
+        uputs("signals: segv death ok\n");
     }
 
     uputs("process model ok\n");

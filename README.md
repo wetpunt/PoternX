@@ -88,6 +88,11 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   low 7 bits of the `wait4` status. There is no job control
   (`SIGSTOP`/`SIGTSTP` are dropped) and no process groups (`kill(pid 0)`
   means self).
+- **Copy-on-write fork (main, after 1.3).** The user window is mapped with
+  4 KiB pages: `fork` shares the parent's frames read-only and the first
+  write to a shared page faults in a private copy (`CR0.WP` makes kernel
+  `copy_to_user` writes take the same path). Unresolvable ring-3 faults
+  kill the process with `SIGSEGV` instead of panicking the kernel.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -101,7 +106,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   and a v2 snapshot is migrated automatically.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 109 checks, 0 failures, and
+- **Verified offline.** `make test` reports 110 checks, 0 failures, and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -416,7 +421,8 @@ anonymous mappings and file-backed mappings of regular userfs files (the
 file is copied into the arena at map time; `MAP_SHARED` writes are flushed
 back on `munmap`, `execve` and process exit). `MAP_FIXED` outside the arena
 returns an error. `mprotect` validates its
-arguments, but inside the single 2 MiB huge page permissions stay advisory.
+arguments; permissions stay advisory, but the 4 KiB window pages are
+read-only while shared after a copy-on-write `fork`.
 `dup`/`dup2` share a refcounted open-file description, so duplicated
 descriptors share one file offset; sockets share a reference-counted pool
 entry the same way (`dup`/`dup2` between the file range 0-7 and the socket

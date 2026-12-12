@@ -333,7 +333,9 @@ typedef struct {
     int pid;
     int ppid;
     int exit_status;
-    u64 window_phys;                /* 2 MiB aligned physical user window */
+    u64 window_phys;                /* owned 2 MiB base, USER_LOAD_BASE for
+                                       the root, 0 when COW-shared */
+    u64 pt_phys;                    /* page-table page of the user window */
     u64 cr3;
     u64 user_rsp;
     u64 user_rip;
@@ -3221,29 +3223,46 @@ static i64 sys_set_robust_list(u64 head, u64 len)
 extern u64 g_user_rsp;              /* set by syscall_entry */
 
 static int  load_elf(const u8 *elf, size_t size, u64 *entry_out);
-static u64  setup_user_cr3(u64 window_phys);
+static u64  setup_user_cr3(u64 window_phys, u64 *pt_out);
+static u64  setup_user_cr3_cow(user_proc_t *parent, u64 *pt_out);
 
 #define USER_WINDOW_PAGES (USER_WINDOW_SIZE >> 12)
 #define USER_WNOHANG 1
 
-static u64 user_window_alloc(void)
-{
-    return pmm_alloc_pages_aligned(USER_WINDOW_PAGES, USER_WINDOW_SIZE);
-}
+#define PTE_FRAME_MASK 0x000FFFFFFFFFF000ULL
 
-static void user_window_free(u64 phys)
+/* A frame is shared while any other live process maps it in its window. */
+static int proc_frame_shared(u64 frame, user_proc_t *self)
 {
-    if (phys && phys != USER_LOAD_BASE) {
-        pmm_free_pages(phys, USER_WINDOW_PAGES);
+    for (int i = 0; i < PROC_MAX; i++) {
+        user_proc_t *q = &g_procs[i];
+        if (q == self || !q->pt_phys) continue;
+        const u64 *pt = (const u64 *)(uintptr_t)q->pt_phys;
+        for (u64 j = 0; j < USER_WINDOW_PAGES; j++) {
+            if ((pt[j] & PTE_FRAME_MASK) == frame) return 1;
+        }
     }
+    return 0;
 }
 
 static void proc_release_window(user_proc_t *p)
 {
-    user_window_free(p->window_phys);
+    if (p->pt_phys) {
+        u64 *pt = (u64 *)(uintptr_t)p->pt_phys;
+        for (u64 j = 0; j < USER_WINDOW_PAGES; j++) {
+            u64 frame = pt[j] & PTE_FRAME_MASK;
+            if (!frame) continue;
+            /* the reserved root window is never freed */
+            if (frame >= USER_LOAD_BASE &&
+                frame < USER_LOAD_BASE + USER_WINDOW_SIZE) continue;
+            if (proc_frame_shared(frame, p)) continue;
+            pmm_free_page(frame);
+        }
+        p->pt_phys = 0;
+    }
     p->window_phys = 0;
     if (p->cr3) {
-        pmm_free_pages(p->cr3, 3);
+        pmm_free_pages(p->cr3, 4);    /* pml4, pdpt, pd, pt (contiguous) */
         p->cr3 = 0;
     }
 }
@@ -3373,21 +3392,17 @@ static i64 sys_fork(void)
     }
     if (!child) return -11;             /* -EAGAIN */
 
-    u64 win = user_window_alloc();
-    if (!win) return -12;               /* -ENOMEM */
-    memcpy((void *)(uintptr_t)win, (const void *)(uintptr_t)USER_LOAD_BASE,
-           USER_WINDOW_SIZE);
-
-    u64 cr3 = setup_user_cr3(win);
-    if (!cr3) {
-        user_window_free(win);
-        return -12;
-    }
+    /* Copy-on-write: the child shares the parent's window frames
+     * read-only; writes fault a private copy in (poternx_user_fault). */
+    u64 cow_pt = 0;
+    u64 cr3 = setup_user_cr3_cow(parent, &cow_pt);
+    if (!cr3) return -12;               /* -ENOMEM */
 
     memset(child, 0, sizeof(*child));
     child->pid = g_next_pid++;
     child->ppid = parent->pid;
-    child->window_phys = win;
+    child->window_phys = 0;
+    child->pt_phys = cow_pt;
     child->cr3 = cr3;
     child->user_rsp = g_user_rsp;
     child->user_rip = g_active_frame->rcx;
@@ -4020,11 +4035,13 @@ static int load_elf(const u8 *elf, size_t size, u64 *entry_out)
     return loaded;
 }
 
-/* Build a process CR3 that keeps every kernel mapping intact but points the
- * 32 MiB user window at `window_phys` as a user-accessible huge page. */
-static u64 setup_user_cr3(u64 window_phys)
+/* Four contiguous table pages: pml4, pdpt, pd, pt. The user window is
+ * mapped through the pt page (512 x 4 KiB entries) so fork can share it
+ * copy-on-write; the PDE itself stays present|rw|user and the PTEs carry
+ * the per-page read-only state. */
+static u64 user_cr3_tables(u64 *pt_out)
 {
-    u64 phys = pmm_alloc_pages(3);
+    u64 phys = pmm_alloc_pages(4);
     if (!phys) {
         kputs("userland: cannot allocate user page tables\n");
         return 0;
@@ -4040,11 +4057,86 @@ static u64 setup_user_cr3(u64 window_phys)
 
     pml4[0] = (phys + 4096) | 0x07;
     pdpt[0] = (phys + 8192) | 0x07;
+    pd[USER_LOAD_BASE >> 21] = (phys + 12288) | 0x07;
 
-    /* user window, 2 MiB page: present | rw | user | huge. */
-    pd[USER_LOAD_BASE >> 21] = (window_phys & ~(USER_WINDOW_SIZE - 1)) | 0x87;
-
+    *pt_out = phys + 12288;
     return phys;
+}
+
+static u64 setup_user_cr3(u64 window_phys, u64 *pt_out)
+{
+    u64 phys = user_cr3_tables(pt_out);
+    if (!phys) return 0;
+    u64 *pt = (u64 *)(uintptr_t)(*pt_out);
+    for (u64 j = 0; j < USER_WINDOW_PAGES; j++) {
+        pt[j] = (window_phys + j * 4096u) | 0x07;   /* present|rw|user */
+    }
+    return phys;
+}
+
+/* Child tables share the parent's window frames, read-only on both
+ * sides; the write-fault path (poternx_user_fault) copies a page the
+ * first time either process writes to it. */
+static u64 setup_user_cr3_cow(user_proc_t *parent, u64 *pt_out)
+{
+    u64 phys = user_cr3_tables(pt_out);
+    if (!phys) return 0;
+    u64 *ppt = (u64 *)(uintptr_t)parent->pt_phys;
+    u64 *pt = (u64 *)(uintptr_t)(*pt_out);
+    for (u64 j = 0; j < USER_WINDOW_PAGES; j++) {
+        pt[j] = ppt[j] & ~2ULL;
+        ppt[j] &= ~2ULL;
+    }
+    /* flush the parent's TLB so its stale writable entries are gone */
+    __asm__ volatile("mov %0, %%cr3" ::"r"(parent->cr3) : "memory");
+    return phys;
+}
+
+/* Page-fault hook for copy-on-write (and ring-3 SIGSEGV). Called from
+ * the #PF path with the faulting CR3 active; g_current is the faulting
+ * process. Returns 1 when the faulting instruction may retry. A
+ * write to a shared read-only page copies it first; CR0.WP makes the
+ * same path cover kernel copy_to_user writes into shared pages.
+ * Unresolvable ring-3 faults kill the process with SIGSEGV. */
+int poternx_user_fault(u64 cr2, u64 error)
+{
+    user_proc_t *p = g_current;
+    int user_mode = (error & 4) != 0;
+    if (!p || !p->pt_phys) return 0;
+
+    if (cr2 < USER_LOAD_BASE || cr2 >= USER_LOAD_END) {
+        if (user_mode) proc_die_signal(11);   /* SIGSEGV */
+        return 0;
+    }
+
+    u64 *pt = (u64 *)(uintptr_t)p->pt_phys;
+    u64 idx = (cr2 - USER_LOAD_BASE) >> 12;
+    u64 ent = pt[idx];
+    if (!(ent & 1ULL)) {                       /* not present */
+        if (user_mode) proc_die_signal(11);
+        return 0;
+    }
+
+    if ((error & 2) && !(ent & 2ULL)) {        /* write to read-only page */
+        u64 frame = ent & PTE_FRAME_MASK;
+        if (!proc_frame_shared(frame, p)) {
+            pt[idx] = ent | 2ULL;              /* sole owner: reclaim RW */
+        } else {
+            u64 nf = pmm_alloc_page();
+            if (!nf) {
+                if (user_mode) proc_die_signal(11);
+                return 0;
+            }
+            memcpy((void *)(uintptr_t)nf,
+                   (const void *)(uintptr_t)frame, 4096);
+            pt[idx] = nf | 0x07ULL;
+        }
+        __asm__ volatile("invlpg (%0)" ::"r"(cr2) : "memory");
+        return 1;
+    }
+
+    if (user_mode) proc_die_signal(11);
+    return 0;
 }
 
 static void userland_proc_init(void)
@@ -4068,7 +4160,7 @@ int userland_run(const u8 *elf, size_t size)
     root->pid = g_next_pid++;
     root->ppid = 0;
     root->window_phys = USER_LOAD_BASE;
-    root->cr3 = setup_user_cr3(USER_LOAD_BASE);
+    root->cr3 = setup_user_cr3(USER_LOAD_BASE, &root->pt_phys);
     if (!root->cr3) {
         return -1;
     }
