@@ -279,6 +279,57 @@ void _start(void)
         uputs("nonblock: SOCK_NONBLOCK ok\n");
     }
 
+    /* --- ABI batch 6: file-backed mmap, vector I/O on pipes --- */
+    {
+        int mfd = uopen("/abimmap.txt", O_CREAT | O_RDWR | O_TRUNC);
+        if (mfd < 0) fail("mmap file open");
+        if (uwrite(mfd, "hello-map", 9) != 9) fail("mmap file write");
+
+        if ((i64)ummap(0, 4096, PROT_READ, MAP_PRIVATE, mfd, 1) >= 0) {
+            fail("mmap unaligned offset");
+        }
+        char *mp = (char *)ummap(0, 4096, PROT_READ, MAP_PRIVATE, mfd, 0);
+        if ((i64)mp < 0) fail("mmap file private");
+        if (!bytes_are((const u8 *)mp, "hello-map", 9)) fail("mmap private data");
+        if (umunmap(mp, 4096) != 0) fail("munmap private");
+        uputs("mmap: file private ok\n");
+
+        char *ms = (char *)ummap(0, 4096, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED, mfd, 0);
+        if ((i64)ms < 0) fail("mmap file shared");
+        ms[0] = 'X';
+        ms[5] = 'M';
+        if (umunmap(ms, 4096) != 0) fail("munmap shared");
+        char fb[16];
+        if (upread(mfd, fb, 9, 0) != 9 ||
+            !bytes_are((const u8 *)fb, "XelloMmap", 9)) {
+            fail("mmap shared flush");
+        }
+        uclose(mfd);
+        uunlink("/abimmap.txt");
+        uputs("mmap: file shared flush ok\n");
+
+        int pfds[2];
+        if (upipe(pfds) != 0) fail("pipe vector create");
+        user_iovec_t pw[2], pr[2];
+        pw[0].iov_base = (void *)"ab";
+        pw[0].iov_len = 2;
+        pw[1].iov_base = (void *)"cde";
+        pw[1].iov_len = 3;
+        if (uwritev(pfds[1], pw, 2) != 5) fail("pipe writev");
+        char pb1[4] = {0, 0, 0, 0}, pb2[4] = {0, 0, 0, 0};
+        pr[0].iov_base = pb1;
+        pr[0].iov_len = 2;
+        pr[1].iov_base = pb2;
+        pr[1].iov_len = 3;
+        if (ureadv(pfds[0], pr, 2) != 5) fail("pipe readv");
+        if (!bytes_are((const u8 *)pb1, "ab", 2) ||
+            !bytes_are((const u8 *)pb2, "cde", 3)) fail("pipe vector data");
+        uclose(pfds[0]);
+        uclose(pfds[1]);
+        uputs("pipe: writev/readv ok\n");
+    }
+
     uputs("abi4 ok\n");
     uexit(0);
     for (;;) __asm__ volatile("hlt");

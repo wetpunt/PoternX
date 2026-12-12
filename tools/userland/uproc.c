@@ -262,6 +262,39 @@ void _start(void)
         uputs("tcp server: accept answered\n");
     }
 
+    /* Vector pipe I/O across a fork: the parent blocks in readv() before
+     * the child writes, and the restarted syscall must see both segments. */
+    {
+        int vpf[2];
+        if (upipe(vpf) != 0) fail("vector pipe create");
+        pid = ufork();
+        if (pid < 0) fail("fork vector pipe");
+        if (pid == 0) {
+            user_iovec_t cw[2];
+            cw[0].iov_base = (void *)"vec-";
+            cw[0].iov_len = 4;
+            cw[1].iov_base = (void *)"pipe";
+            cw[1].iov_len = 4;
+            uexit(uwritev(vpf[1], cw, 2) == 8 ? 0 : 31);
+        }
+        char vb1[8] = {0}, vb2[8] = {0};
+        user_iovec_t cr[2];
+        cr[0].iov_base = vb1;
+        cr[0].iov_len = 4;
+        cr[1].iov_base = vb2;
+        cr[1].iov_len = 4;
+        i64 vn = ureadv(vpf[0], cr, 2);
+        got = uwait4(pid, &st);
+        uclose(vpf[0]);
+        uclose(vpf[1]);
+        if (vn != 8 || got != pid || status_code(st) != 0 ||
+            vb1[0] != 'v' || vb1[3] != '-' || vb2[0] != 'p' ||
+            vb2[3] != 'e') {
+            fail("pipe vector blocking");
+        }
+        uputs("pipe: vector blocking ok\n");
+    }
+
     uputs("process model ok\n");
     uexit(0);
 }

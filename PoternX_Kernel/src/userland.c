@@ -310,6 +310,19 @@ typedef struct {
 #define PROC_RUNNING 3
 #define PROC_ZOMBIE  4
 
+/* One live mmap region (anonymous regions are tracked only when they
+ * back a file that MAP_SHARED writes must flush to). */
+#define USER_MAP_MAX 8
+typedef struct {
+    int used;
+    u64 addr;
+    u64 len;                        /* rounded length */
+    int file;                       /* userfs slot (1-based), 0 = anonymous */
+    u64 off;
+    int shared;
+    int prot;
+} user_map_t;
+
 typedef struct {
     int state;
     int pid;
@@ -329,6 +342,7 @@ typedef struct {
     u64 fs_base;
     u64 clear_tid;
     u64 robust_list;
+    user_map_t maps[USER_MAP_MAX];
 } user_proc_t;
 
 static user_open_t g_user_open[USERFS_MAX_OFDS];
@@ -1257,15 +1271,99 @@ static int user_prot_ok(u64 prot)
     return (prot & ~(u64)(PROT_READ | PROT_WRITE | PROT_EXEC)) == 0;
 }
 
+/* Write back MAP_SHARED file bytes overlapped by [addr, addr+len). */
+static void user_maps_flush(user_proc_t *p, u64 addr, u64 len)
+{
+    if (!p || p != g_current) return;
+    u64 end = addr + len;
+    for (int i = 0; i < USER_MAP_MAX; i++) {
+        user_map_t *m = &p->maps[i];
+        if (!m->used || !m->shared || !(m->prot & PROT_WRITE) ||
+            m->file <= 0) continue;
+        u64 ms = m->addr, me = m->addr + m->len;
+        if (me <= addr || ms >= end) continue;
+        u64 s = ms < addr ? addr : ms;
+        u64 e = me > end ? end : me;
+        userfs_slot_t *slot = &g_userfs[m->file - 1];
+        u64 foff = m->off + (s - ms);
+        u64 n = e - s;
+        if (foff > USERFS_FILE_CAP) continue;
+        if (n > USERFS_FILE_CAP - foff) n = USERFS_FILE_CAP - foff;
+        if (foff > slot->size) {
+            u64 gap = foff - slot->size;
+            if (gap > USERFS_FILE_CAP) continue;
+            memset(slot->data + slot->size, 0, (size_t)gap);
+            slot->size = (u32)(slot->size + gap);
+        }
+        memcpy(slot->data + foff, (const void *)(uintptr_t)s, (size_t)n);
+        if (foff + n > slot->size) slot->size = (u32)(foff + n);
+        userfs_mark_dirty();
+    }
+}
+
+/* Flush and drop map records overlapped by [addr, addr+len). */
+static void user_maps_remove(user_proc_t *p, u64 addr, u64 len)
+{
+    if (!p) return;
+    user_maps_flush(p, addr, len);
+    u64 end = addr + len;
+    for (int i = 0; i < USER_MAP_MAX; i++) {
+        user_map_t *m = &p->maps[i];
+        if (!m->used) continue;
+        u64 ms = m->addr, me = m->addr + m->len;
+        if (me <= addr || ms >= end) continue;
+        if (ms >= addr && me <= end) {
+            memset(m, 0, sizeof(*m));
+        } else if (ms < addr && me > end) {
+            m->len = addr - ms;              /* tail survives; hole ignored */
+        } else if (ms >= addr) {
+            u64 cut = end - ms;
+            m->addr += cut;
+            m->off += cut;
+            m->len -= cut;
+        } else {
+            m->len = addr - ms;
+        }
+    }
+}
+
+static void user_maps_flush_all(user_proc_t *p)
+{
+    if (!p) return;
+    for (int i = 0; i < USER_MAP_MAX; i++) {
+        if (p->maps[i].used) {
+            user_maps_flush(p, p->maps[i].addr, p->maps[i].len);
+        }
+    }
+    memset(p->maps, 0, sizeof(p->maps));
+}
+
 static i64 sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, i64 fd, u64 off)
 {
     if (!len || (len + 4095u) < len) return -12;      /* -ENOMEM */
     if (!user_prot_ok(prot)) return -22;              /* -EINVAL */
-    if ((flags & MAP_ANONYMOUS) == 0 || fd != -1 || off != 0) {
-        return -22;                                   /* file-backed not supported */
-    }
     if (flags & ~(u64)(MAP_PRIVATE | MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS)) {
         return -22;
+    }
+    if ((flags & MAP_PRIVATE) && (flags & MAP_SHARED)) return -22;
+
+    int anon = (flags & MAP_ANONYMOUS) != 0;
+    user_open_t *file = 0;
+    int file_slot = 0;
+    if (anon) {
+        if (fd != -1 || off != 0) return -22;
+    } else {
+        if (fd < 0 || fd >= USERFS_MAX_FDS) return -9;   /* -EBADF */
+        if (off & 4095ULL) return -22;                   /* -EINVAL */
+        file = user_ofd_get((int)fd);
+        if (!file || file->kind != USER_OFD_FILE) return -19; /* -ENODEV */
+        if (file->file == 0) return -21;                 /* -EISDIR */
+        file_slot = file->file;
+        if ((flags & MAP_SHARED) && (prot & PROT_WRITE) &&
+            (file->flags & O_ACCMODE) == 0) {
+            return -13;                                  /* -EACCES */
+        }
+        if (off > USERFS_FILE_CAP) return -22;
     }
 
     u64 rounded = (len + 4095u) & ~4095ULL;
@@ -1286,7 +1384,32 @@ static i64 sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, i64 fd, u64 off)
         g_user_mmap_floor = base;
     }
 
+    user_map_t *track = 0;
+    if (!anon) {
+        for (int i = 0; i < USER_MAP_MAX; i++) {
+            if (!g_current->maps[i].used) { track = &g_current->maps[i]; break; }
+        }
+        if (!track) return -12;                          /* -ENOMEM */
+    }
+    if (flags & MAP_FIXED) {
+        user_maps_remove(g_current, base, rounded);
+        if (base < g_user_mmap_floor) g_user_mmap_floor = base;
+    }
+
     memset((void *)(uintptr_t)base, 0, (size_t)rounded);
+    if (!anon) {
+        userfs_slot_t *slot = &g_userfs[file_slot - 1];
+        u64 avail = slot->size > off ? slot->size - off : 0;
+        u64 n = len < avail ? len : avail;
+        if (n) memcpy((void *)(uintptr_t)base, slot->data + off, (size_t)n);
+        track->used = 1;
+        track->addr = base;
+        track->len = rounded;
+        track->file = file_slot;
+        track->off = off;
+        track->shared = (flags & MAP_SHARED) != 0;
+        track->prot = (int)prot;
+    }
     return (i64)base;
 }
 
@@ -1295,6 +1418,7 @@ static i64 sys_munmap(u64 addr, u64 len)
     if (!addr || !len) return -22;                    /* -EINVAL */
     if ((addr & 4095ULL) || (len & 4095ULL)) return -22;
     if (!user_range_ok(addr, len)) return -14;
+    user_maps_remove(g_current, addr, len);   /* flushes MAP_SHARED first */
     if (addr + len == g_user_mmap_floor && addr >= g_user_brk) {
         g_user_mmap_floor = addr;                     /* reclaim newest bump */
     }
@@ -1764,15 +1888,19 @@ static i64 user_console_write(u64 buf, u64 count)
     return (i64)count;
 }
 
-static i64 user_pipe_read(user_pipe_t *pipe, u64 buf, u64 count)
+/* Non-blocking pipe transfer of at most the available bytes. Sets *again
+ * when no progress is possible right now (empty but writers remain, or
+ * full). Vector I/O uses these and never blocks after making progress,
+ * which keeps it restart-safe. */
+static i64 user_pipe_read_nb(user_pipe_t *pipe, u64 buf, u64 count, int *again)
 {
     if (count == 0) return 0;
     if (!user_range_ok(buf, count)) return -14;
     if (pipe->count == 0) {
         if (pipe->writers == 0) return 0;   /* EOF: no writers left */
-        user_block_current();               /* restarted when data arrives */
+        *again = 1;
+        return 0;
     }
-
     u64 n = count < pipe->count ? count : pipe->count;
     u8 *dst = (u8 *)(uintptr_t)buf;
     for (u64 i = 0; i < n; i++) {
@@ -1784,17 +1912,13 @@ static i64 user_pipe_read(user_pipe_t *pipe, u64 buf, u64 count)
     return (i64)n;
 }
 
-static i64 user_pipe_write(user_pipe_t *pipe, u64 buf, u64 count)
+static i64 user_pipe_write_nb(user_pipe_t *pipe, u64 buf, u64 count, int *again)
 {
     if (count == 0) return 0;
     if (!user_range_ok(buf, count)) return -14;
     if (pipe->readers == 0) return -13;     /* -EPIPE */
-
     u32 space = USER_PIPE_CAP - pipe->count;
-    if (space == 0 || (count <= USER_PIPE_CAP && space < count)) {
-        user_block_current();               /* restarted when space appears */
-    }
-
+    if (space == 0) { *again = 1; return 0; }
     u64 n = count < space ? count : space;
     const u8 *src = (const u8 *)(uintptr_t)buf;
     for (u64 i = 0; i < n; i++) {
@@ -1804,6 +1928,28 @@ static i64 user_pipe_write(user_pipe_t *pipe, u64 buf, u64 count)
     }
     proc_wake_all();
     return (i64)n;
+}
+
+static i64 user_pipe_read(user_pipe_t *pipe, u64 buf, u64 count)
+{
+    int again = 0;
+    i64 n = user_pipe_read_nb(pipe, buf, count, &again);
+    if (again) user_block_current();        /* restarted when data arrives */
+    return n;
+}
+
+static i64 user_pipe_write(user_pipe_t *pipe, u64 buf, u64 count)
+{
+    if (count == 0 || !user_range_ok(buf, count)) {
+        return count == 0 ? 0 : -14;
+    }
+    if (pipe->readers == 0) return -13;     /* -EPIPE */
+    u32 space = USER_PIPE_CAP - pipe->count;
+    if (space == 0 || (count <= USER_PIPE_CAP && space < count)) {
+        user_block_current();               /* restarted when space appears */
+    }
+    int again = 0;
+    return user_pipe_write_nb(pipe, buf, count, &again);
 }
 
 static i64 sys_pipe_impl(u64 fds_addr, int cloexec)
@@ -2128,7 +2274,30 @@ static i64 sys_readv(u64 fd, u64 iov_addr, u64 iovcnt)
     user_open_t *file = user_ofd_get((int)fd);
     if (!file) return -9;
     if (file->kind == USER_OFD_STDIO) return file->stdio == 0 ? 0 : -9;
-    if (file->kind != USER_OFD_FILE) return -22;    /* pipes: use read() */
+    if (file->kind == USER_OFD_PIPE_W) return -9;
+    if (file->kind == USER_OFD_PIPE_R) {
+        /* Never block after progress: return a short count instead, so a
+         * restarted syscall cannot re-read earlier segments. */
+        user_pipe_t *pipe = &g_user_pipes[file->pipe];
+        if (!pipe->used) return -9;
+        u64 total = 0;
+        for (i64 i = 0; i < cnt; i++) {
+            if (iov[i].iov_len == 0) continue;
+            int again = 0;
+            i64 n = user_pipe_read_nb(pipe, iov[i].iov_base,
+                                      iov[i].iov_len, &again);
+            if (n < 0) return total ? (i64)total : n;
+            if (again) {
+                if (total) return (i64)total;
+                user_block_current();       /* nothing consumed yet */
+            }
+            if (n == 0) break;              /* EOF */
+            total += (u64)n;
+            if ((u64)n < iov[i].iov_len) break;
+        }
+        return (i64)total;
+    }
+    if (file->kind != USER_OFD_FILE) return -22;
     if (file->file == 0) return -21;                /* -EISDIR */
 
     u64 total = 0;
@@ -2162,7 +2331,36 @@ static i64 sys_writev(u64 fd, u64 iov_addr, u64 iovcnt)
         }
         return -9;
     }
-    if (file->kind != USER_OFD_FILE) return -22;    /* pipes: use write() */
+    if (file->kind == USER_OFD_PIPE_R) return -9;
+    if (file->kind == USER_OFD_PIPE_W) {
+        user_pipe_t *pipe = &g_user_pipes[file->pipe];
+        if (!pipe->used) return -9;
+        u64 req = 0;
+        for (i64 i = 0; i < cnt; i++) req += iov[i].iov_len;
+        if (pipe->readers == 0) return -13;         /* -EPIPE */
+        /* Small vector writes are all-or-block, like write(): block before
+         * writing anything (restart-safe), never mid-vector. */
+        if (req <= USER_PIPE_CAP &&
+            (u64)(USER_PIPE_CAP - pipe->count) < req) {
+            user_block_current();
+        }
+        u64 total = 0;
+        for (i64 i = 0; i < cnt; i++) {
+            if (iov[i].iov_len == 0) continue;
+            int again = 0;
+            i64 n = user_pipe_write_nb(pipe, iov[i].iov_base,
+                                       iov[i].iov_len, &again);
+            if (n < 0) return total ? (i64)total : n;
+            if (again) {
+                if (total) return (i64)total;
+                user_block_current();       /* nothing written yet */
+            }
+            total += (u64)n;
+            if ((u64)n < iov[i].iov_len) break;
+        }
+        return (i64)total;
+    }
+    if (file->kind != USER_OFD_FILE) return -22;
     if (file->file == 0) return -21;                /* -EISDIR */
 
     u64 total = 0;
@@ -2955,6 +3153,7 @@ static void user_block_current(void)
 
 static void proc_close_all(user_proc_t *p)
 {
+    user_maps_flush_all(p);         /* MAP_SHARED writes reach the file */
     for (int fd = 0; fd < USERFS_MAX_FDS; fd++) {
         if (!p->files[fd].used) continue;
         int oi = p->files[fd].ofd;
@@ -3041,6 +3240,7 @@ static i64 sys_fork(void)
     memcpy(child->cwd, parent->cwd, USERFS_NAME_MAX);
     child->brk = parent->brk;
     child->mmap_floor = parent->mmap_floor;
+    memcpy(child->maps, parent->maps, sizeof(child->maps));
     child->fs_base = parent->fs_base;
     child->clear_tid = 0;
     child->robust_list = 0;
@@ -3112,9 +3312,20 @@ static i64 sys_execve(u64 path_addr)
     }
     if (!elf) return -2;                /* -ENOENT */
 
+    /* Flush shared maps while the old image is still in the window. */
+    for (int i = 0; i < USER_MAP_MAX; i++) {
+        if (g_current->maps[i].used) {
+            user_maps_flush(g_current, g_current->maps[i].addr,
+                            g_current->maps[i].len);
+        }
+    }
+
     memset((void *)(uintptr_t)USER_LOAD_BASE, 0, USER_WINDOW_SIZE);
     u64 entry = 0;
     if (load_elf(elf, elf_size, &entry) < 0) return -8;   /* -ENOEXEC */
+
+    /* The old image has been replaced: drop its map records. */
+    memset(g_current->maps, 0, sizeof(g_current->maps));
 
     /* Close close-on-exec descriptors, like Linux execve(). */
     for (int fd = 0; fd < USERFS_MAX_FDS; fd++) {
