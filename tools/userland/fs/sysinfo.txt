@@ -1,0 +1,4 @@
+PoternX user window: 32..34 MiB
+User ABI: Linux syscall numbers
+Available: write getpid open read close uname clock_gettime
+No dynamic linker, no VFS daemon, no per-process paging yet.

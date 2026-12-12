@@ -1,0 +1,261 @@
+#!/bin/bash
+# Headless regression test: boot the image, capture the serial log, check it.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+
+IMG=build/poternx.img
+LOG=build/serial.log
+LOG2=build/serial2.log
+PORT=4556
+TAP=tap9
+HTTPLOG=/tmp/poternx-http.log
+DNSLOG=/tmp/poternx-dns.log
+HPID=
+DPID=
+
+[ -f "$IMG" ] || { echo "check: $IMG missing, run make first" >&2; exit 1; }
+
+cleanup() {
+  if [ -n "$HPID" ]; then
+    kill $HPID 2>/dev/null
+    wait $HPID 2>/dev/null
+  fi
+  if [ -n "$DPID" ]; then
+    kill $DPID 2>/dev/null
+    wait $DPID 2>/dev/null
+  fi
+  ip link set $TAP down 2>/dev/null
+  ip tuntap del dev $TAP mode tap 2>/dev/null
+}
+trap cleanup EXIT
+
+mkdir -p build
+rm -f "$LOG"
+pkill -f "qemu-system-x86_64.*$IMG" 2>/dev/null
+sleep 0.3
+
+ip tuntap del dev $TAP mode tap 2>/dev/null || true
+ip tuntap add dev $TAP mode tap || { echo "check: cannot create $TAP" >&2; exit 1; }
+ip addr add 10.0.2.2/24 dev $TAP || { echo "check: cannot address $TAP" >&2; exit 1; }
+ip addr add 10.0.2.3/24 dev $TAP || { echo "check: cannot address DNS on $TAP" >&2; exit 1; }
+ip addr add 10.0.2.100/24 dev $TAP || { echo "check: cannot address HTTP on $TAP" >&2; exit 1; }
+ip link set $TAP up || { echo "check: cannot bring up $TAP" >&2; exit 1; }
+python3 -m http.server 80 --bind 10.0.2.100 >"$HTTPLOG" 2>&1 &
+HPID=$!
+python3 tools/local_dns.py 10.0.2.3 >"$DNSLOG" 2>&1 &
+DPID=$!
+sleep 0.5
+
+qemu-system-x86_64 -machine pc -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev tap,id=n0,ifname=$TAP,script=no,downscript=no \
+  -device virtio-net-pci,netdev=n0 \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu.out 2>&1 &
+QPID=$!
+
+send_cmd() {
+  local s="$1"
+  local keys=()
+  local i c
+  for ((i=0; i<${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      ' ') keys+=("sendkey spc") ;;
+      '/') keys+=("sendkey slash") ;;
+      '.') keys+=("sendkey dot") ;;
+      '-') keys+=("sendkey minus") ;;
+      *)   keys+=("sendkey $c") ;;
+    esac
+  done
+  keys+=("sendkey ret")
+  python3 tools/monitor.py $PORT "${keys[@]}" >/dev/null 2>&1
+  sleep 0.6
+}
+
+sleep 4
+send_cmd "runelf"
+send_cmd "runelf info"
+send_cmd "runelf heap"
+send_cmd "runelf writefile"
+send_cmd "runelf cat"
+send_cmd "runelf ls"
+send_cmd "runelf stat"
+send_cmd "runelf rm"
+send_cmd "runelf dir"
+send_cmd "runelf abi"
+send_cmd "runelf proc"
+send_cmd "mkdir /tmp"
+send_cmd "cd /tmp"
+send_cmd "pwd"
+send_cmd "ls /"
+send_cmd "cd /"
+send_cmd "rmdir /tmp"
+send_cmd "mkdir /tmp"
+send_cmd "mkdir /tmp/a"
+send_cmd "rmdir /tmp"
+send_cmd "rmdir /tmp/a"
+send_cmd "rmdir /tmp"
+send_cmd "cat /"
+send_cmd "net"
+send_cmd "net arp"
+send_cmd "ping"
+send_cmd "dns localhost"
+send_cmd "dns decoy.test"
+send_cmd "runelf dns"
+send_cmd "http 10.0.2.100"
+send_cmd "runelf http"
+send_cmd "ls -l /"
+send_cmd "cp /sysinfo.txt /c.txt"
+send_cmd "rm /c.txt"
+send_cmd "write /persist.txt keepme"
+send_cmd "savefs"
+send_cmd "rm /persist.txt"
+send_cmd "loadfs"
+send_cmd "cat /persist.txt"
+send_cmd "write /autosave.txt later"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
+# Second boot: prove the snapshot restores automatically after a reboot.
+rm -f "$LOG2"
+qemu-system-x86_64 -machine pc -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev tap,id=n0,ifname=$TAP,script=no,downscript=no \
+  -device virtio-net-pci,netdev=n0 \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG2" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu2.out 2>&1 &
+QPID=$!
+sleep 4
+send_cmd "cat /persist.txt"
+send_cmd "cat /autosave.txt"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
+if [ ! -s "$LOG" ]; then
+  echo "FAIL: no serial output"
+  exit 1
+fi
+if [ ! -s "$LOG2" ]; then
+  echo "FAIL: no serial output on second boot"
+  exit 1
+fi
+
+fail=0
+expect() {
+  local file="${3:-$LOG}"
+  if grep -qF -- "$1" "$file"; then
+    printf '  ok    %s\n' "$2"
+  else
+    printf '  FAIL  %s\n' "$2"
+    fail=1
+  fi
+}
+
+echo "PoternX boot test"
+expect "PoternX Kernel v"            "banner printed"
+expect "magic 0x31544f50"            "boot info magic"
+expect "version 2, boot drive 0x80"  "boot info version and drive"
+expect "GDT + TSS loaded"            "GDT + TSS"
+expect "IDT loaded"                  "IDT"
+expect "interrupts enabled"          "interrupts"
+expect "physical memory:"            "physical allocator"
+expect "kernel heap:"                "kernel heap"
+expect "self-test: 9 passed, 0 failed" "self-tests"
+expect "poternx>"                    "shell prompt"
+expect "Hello from PoternX userland!" "ELF userland loaded"
+expect "userland: 2 PT_LOAD"         "ELF PT_LOAD loader"
+expect "process exited"              "userland exit syscall"
+expect "PoternX userland info"       "second ELF program started"
+expect "uname: PoternX 0.1"          "uname syscall"
+expect "random: "                    "getrandom syscall"
+expect "winsize: "                   "ioctl TIOCGWINSZ"
+expect "uptime:"                     "clock_gettime syscall"
+expect "PoternX Kernel v"            "userfs read syscall"
+expect "PoternX user window: 32..34 MiB" "userfs contents"
+expect "PoternX userland heap"       "brk program started"
+expect "heap ok: 4096 bytes"         "brk user heap"
+expect "writefile: creating /notes.txt" "userfs create"
+expect "writefile: wrote "           "userfs write"
+expect "writefile: fsync ok"         "fsync syscall"
+expect "PoternX userfs is writable." "cat reads userfs"
+expect "cat and ls can read it back." "cat file contents"
+expect "ls: /files"                  "ls program started"
+expect "  sysinfo.txt"               "ls embedded file"
+expect "  notes.txt"                 "ls created file"
+expect "sysinfo size:"               "stat syscall"
+expect "access ok"                   "access syscall"
+expect "rm ok"                       "unlink syscall"
+expect "cwd: /docs"                  "chdir/getcwd syscalls"
+expect "dents ok"                    "getdents in dir"
+expect "dirfs done"                  "mkdir/rmdir syscalls"
+expect "PoternX ABI batch 3"         "ABI batch 3 program started"
+expect "mmap: zero ok at "           "anonymous mmap"
+expect "mmap: second page distinct, mprotect/munmap ok" "mprotect/munmap"
+expect "dup2: shared offset ok"      "dup/dup2 shared offset"
+expect "uid: 0/0 gid: 0/0 tid: 1"    "uid/gid/tid stubs"
+expect "arch_prctl: fs ok"           "arch_prctl syscall"
+expect "poll: ready"                 "poll syscall"
+expect "select: ready"               "select syscall"
+expect "abi3 ok"                     "ABI batch 3 self-test"
+expect "PoternX process model"       "process model program started"
+expect "pid: root 1"                 "root pid"
+expect "pipe: created"               "pipe syscall"
+expect "pipe: read from child"       "pipe read/write"
+expect "wait: child status 42"       "fork/wait status"
+expect "wait: reader child status 7" "pipe blocking write"
+expect "exec: child ran hello"       "execve syscall"
+expect "fork: private address window" "fork address-space copy"
+expect "process model ok"            "process model self-test"
+expect "/tmp"                        "shell pwd in dir"
+expect "d tmp"                       "ls / shows dir"
+expect "removed /tmp"                "shell rmdir"
+expect "rmdir: failed"               "rmdir non-empty fails"
+expect "removed /tmp/a"              "rmdir child"
+expect "cat: /: Is a directory"      "cat dir error"
+expect "virtio-net: 1af4:"            "virtio-net init"
+expect "net     : PCI 1af4:"           "shell net command"
+expect "net arp: reply from 10.0.2.2"  "virtio-net ARP reply"
+expect "bytes from 10.0.2.2"           "ICMP echo reply"
+expect "0% packet loss"               "ICMP ping statistics"
+expect "dns: localhost -> 127.0.0.1"  "UDP DNS lookup"
+expect "dns: decoy.test -> 127.0.0.1"  "DNS reply validation"
+expect "user dns: localhost -> 127.0.0.1" "socket ABI DNS"
+expect "http: first response line: HTTP/" "TCP HTTP response"
+expect "http: received"                "TCP HTTP statistics"
+expect "user http: local port "        "getsockname syscall"
+expect "user http: peer 10.0.2.100:80" "getpeername syscall"
+expect "user http: shutdown ok"        "shutdown syscall"
+expect "user http: HTTP/"              "socket stream HTTP"
+expect "-rw-r--r--"                  "shell ls -l mode"
+expect "copied /sysinfo.txt -> /c.txt" "shell cp"
+expect "removed /c.txt"              "shell rm copied file"
+expect "userfs saved to disk"        "userfs save"
+expect "userfs restored from previous snapshot" "userfs load (undo)"
+expect "keepme"                      "userfs persisted contents"
+expect "userfs restored from disk"   "userfs auto-load at boot" "$LOG2"
+expect "keepme"                      "persisted file survives reboot" "$LOG2"
+expect "later"                       "autosaved file survives reboot" "$LOG2"
+
+if grep -qF "virtio-gpu 2D" "$LOG"; then
+  grep -F "video      :" "$LOG" | head -1 | sed 's/^/  info  /'
+  grep -F "console    :" "$LOG" | head -1 | sed 's/^/  info  /'
+  grep -F "virtio-gpu: 1af4" "$LOG" | head -1 | sed 's/^/  info  /'
+  expect "virtio-gpu 2D" "virtio-gpu scanout"
+elif grep -qF "framebuffer" "$LOG"; then
+  grep -F "video      :" "$LOG" | head -1 | sed 's/^/  info  /'
+  grep -F "console    :" "$LOG" | head -1 | sed 's/^/  info  /'
+else
+  echo "  info  VGA text mode fallback (no linear framebuffer)"
+fi
+
+if [ "$fail" -eq 0 ]; then
+  echo "PASS"
+else
+  echo "FAIL: see $LOG"
+fi
+exit $fail

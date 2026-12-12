@@ -1,0 +1,747 @@
+; ============================================================
+;  PotLoader - stage 2
+;  - collects the BIOS E820 memory map
+;  - grabs the 8x16 VGA font for the kernel's graphics console
+;  - selects a VBE linear framebuffer mode (if available)
+;  - enables A20, loads the kernel with ATA PIO
+;  - builds identity page tables (first GiB, the framebuffer GiB and the
+;    0xC0000000..0xFFFFFFFF PCI MMIO window used by virtio-gpu)
+;  - enters x86-64 long mode and passes a boot info block
+; ============================================================
+[BITS 16]
+[ORG 0x8000]
+
+%ifndef KERNEL_SECTORS
+%define KERNEL_SECTORS 512
+%endif
+
+%ifndef KERNEL_SIZE
+%define KERNEL_SIZE 0x200000
+%endif
+
+KERNEL_LBA      equ 33          ; stage 2 occupies LBA 1..32
+KERNEL_PHYS     equ 0x100000
+PML4_PHYS       equ 0x70000
+PDPT_PHYS       equ 0x71000
+PD_PHYS         equ 0x72000      ; first 1 GiB
+FBPD_PHYS       equ 0x73000      ; the 1 GiB window holding the framebuffer
+TOPPD_PHYS      equ 0x74000      ; 0xC0000000..0xFFFFFFFF (PCI MMIO, virtio)
+BOOTINFO_PHYS   equ 0x4000
+MEMMAP_PHYS     equ 0x5000
+VBE_CTRL        equ 0x5800       ; VBE controller info (512 bytes)
+FONT_PHYS       equ 0x6000       ; 96 glyphs x bytes-per-char
+VBE_MODEINFO    equ 0x6C00       ; VBE mode info block (256 bytes)
+STACK_TOP       equ 0x90000
+
+; boot info offsets
+BI_FB_ADDR      equ 80
+BI_FB_WIDTH     equ 88
+BI_FB_HEIGHT    equ 92
+BI_FB_PITCH     equ 96
+BI_FB_BPP       equ 100
+BI_FB_RPOS      equ 104
+BI_FB_RSIZE     equ 108
+BI_FB_GPOS      equ 112
+BI_FB_GSIZE     equ 116
+BI_FB_BPOS      equ 120
+BI_FB_BSIZE     equ 124
+BI_FB_AVAIL     equ 128
+BI_FONT_ADDR    equ 132
+BI_FONT_WIDTH   equ 136
+BI_FONT_HEIGHT  equ 140
+BI_TEXT_MODE    equ 144
+
+start:
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x7000
+    sti
+    mov [boot_drive], dl
+
+%ifdef POT_DEBUG
+    call dbg_init
+    mov al, 'S'
+    call dbg
+%endif
+
+    call clear_screen
+    mov si, msg_stage2
+    call print
+
+    ; ---- enable A20 (fast A20 gate) ----
+    in al, 0x92
+    test al, 2
+    jnz .a20_done
+    or al, 2
+    and al, 0xFE
+    out 0x92, al
+.a20_done:
+    mov si, msg_a20
+    call print
+
+    ; ---- E820 memory map ----
+    xor ebx, ebx
+    xor bp, bp                  ; entry counter
+    mov di, MEMMAP_PHYS
+.e820_loop:
+    xor ax, ax
+    mov es, ax
+    mov eax, 0xE820
+    mov edx, 0x534D4150
+    mov ecx, 24
+    mov dword [di + 20], 1      ; request ACPI 3.0 attributes
+    int 0x15
+    jc .e820_done
+    cmp eax, 0x534D4150
+    jne .e820_done
+    cmp ecx, 20
+    jb .e820_done
+    inc bp
+    add di, 24
+    cmp bp, 64
+    jae .e820_done
+    test ebx, ebx
+    jnz .e820_loop
+.e820_done:
+    mov [mmap_count], bp
+    mov si, msg_e820
+    call print
+
+    ; ---- font and framebuffer are optional extras ----
+    call get_font
+    call setup_vbe
+
+    ; ---- enter 32-bit protected mode ----
+    cli
+    lgdt [gdtr]
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    jmp 0x08:pm_start
+
+; ------------------------------------------------------------
+; Copy the 8x16 ROM font (glyphs 32..127) so the kernel can draw
+; text into a linear framebuffer. INT 10h AX=1130h BH=06h.
+; ------------------------------------------------------------
+get_font:
+    push ds
+    push es
+    xor ax, ax
+    mov es, ax
+    mov ax, 0x1130
+    mov bh, 0x06
+    int 0x10
+    jc .bad
+    mov ax, es
+    test ax, ax
+    jz .bad
+    test bp, bp
+    jz .bad
+    mov [font_size], cx         ; bytes per glyph
+    mov [font_rows], dl         ; glyph height in pixels
+    test cx, cx
+    jz .bad
+    cmp cx, 32
+    ja .bad
+
+    mov ax, 96
+    mul cx                      ; DX:AX = 96 * bytes_per_glyph
+    test dx, dx
+    jnz .bad
+    mov [copy_len], ax
+
+    mov si, bp
+    mov ax, cx
+    shl ax, 5                   ; skip glyphs 0..31
+    add si, ax
+    mov ax, es
+    mov ds, ax
+    xor ax, ax
+    mov es, ax                  ; copy into segment 0
+    mov di, FONT_PHYS
+    mov cx, [cs:copy_len]
+    cld
+    rep movsb
+    pop es
+    pop ds
+
+    mov byte [font_ok], 1
+%ifdef POT_DEBUG
+    mov al, 'F'
+    call dbg
+%endif
+    ret
+.bad:
+    mov byte [font_ok], 0
+%ifdef POT_DEBUG
+    mov al, 'f'
+    call dbg
+%endif
+    pop es
+    pop ds
+    ret
+
+; ------------------------------------------------------------
+; Pick the largest 32bpp direct-colour VBE mode up to 1280x1024
+; that has a linear framebuffer, then switch to it.
+; ------------------------------------------------------------
+setup_vbe:
+    mov word [vbe_mode], 0xFFFF
+    mov dword [best_area], 0
+
+    cmp byte [font_ok], 0
+    je .none
+
+    xor ax, ax
+    mov es, ax
+    mov ax, 0x4F00
+    mov di, VBE_CTRL
+    int 0x10
+    cmp ax, 0x004F
+    jne .vbe_fail
+    cmp dword [VBE_CTRL], 0x41534556        ; 'VESA'
+    jne .vbe_fail
+%ifdef POT_DEBUG
+    mov al, 'V'
+    call dbg
+%endif
+
+    mov ax, [VBE_CTRL + 0x10]               ; mode list segment
+    mov fs, ax
+    mov si, [VBE_CTRL + 0x0E]               ; mode list offset
+    mov word [scan_count], 0
+
+.scan:
+    inc word [scan_count]
+    cmp word [scan_count], 512              ; never trust the terminator alone
+    ja .scan_done
+    mov cx, [fs:si]
+    cmp cx, 0xFFFF
+    je .scan_done
+    add si, 2
+    mov [cur_mode], cx
+    push si
+
+    xor ax, ax
+    mov es, ax
+    mov ax, 0x4F01
+    mov cx, [cur_mode]
+    mov di, VBE_MODEINFO
+    int 0x10
+    pop si
+    cmp ax, 0x004F
+    jne .scan
+
+%ifdef POT_DEBUG
+    mov al, ' '
+    call dbg
+    mov ax, [cur_mode]
+    call dbg_hex16
+    mov al, ':'
+    call dbg
+    mov al, [VBE_MODEINFO + 0x19]
+    call dbg_byte
+    mov al, ','
+    call dbg
+    mov al, [VBE_MODEINFO + 0x1B]
+    call dbg_byte
+%endif
+
+    mov ax, [VBE_MODEINFO + 0x00]           ; attributes
+    test ax, 0x0001                         ; mode supported
+    jz .scan
+    test ax, 0x0080                         ; linear framebuffer
+    jz .scan
+
+    cmp byte [VBE_MODEINFO + 0x1B], 6       ; direct colour
+    jne .scan
+    cmp byte [VBE_MODEINFO + 0x19], 32      ; 32 bpp
+    jne .scan
+
+    mov ax, [VBE_MODEINFO + 0x12]           ; width
+    cmp ax, 640
+    jb .scan
+    cmp ax, 1280
+    ja .scan
+    mov bx, [VBE_MODEINFO + 0x14]           ; height
+    cmp bx, 480
+    jb .scan
+    cmp bx, 1024
+    ja .scan
+
+    movzx eax, word [VBE_MODEINFO + 0x12]
+    movzx ebx, word [VBE_MODEINFO + 0x14]
+    imul eax, ebx
+    cmp eax, [best_area]
+    jbe .scan
+    mov [best_area], eax
+    mov ax, [cur_mode]
+    mov [vbe_mode], ax
+    jmp .scan
+
+.scan_done:
+    cmp word [vbe_mode], 0xFFFF
+    je .vbe_fail
+%ifdef POT_DEBUG
+    mov al, 'M'
+    call dbg
+%endif
+
+    mov bx, [vbe_mode]
+    or bx, 0x4000                           ; request linear framebuffer
+    mov ax, 0x4F02
+    int 0x10
+    cmp ax, 0x004F
+    jne .vbe_fail
+%ifdef POT_DEBUG
+    mov al, 'S'
+    call dbg
+%endif
+
+    ; re-read the block: the pitch and base are now authoritative
+    xor ax, ax
+    mov es, ax
+    mov ax, 0x4F01
+    mov cx, [vbe_mode]
+    mov di, VBE_MODEINFO
+    int 0x10
+    cmp ax, 0x004F
+    jne .vbe_fail
+
+    mov eax, [VBE_MODEINFO + 0x28]          ; PhysBasePtr
+    test eax, eax
+    jz .vbe_fail
+
+    mov [BOOTINFO_PHYS + BI_FB_ADDR], eax
+    mov dword [BOOTINFO_PHYS + BI_FB_ADDR + 4], 0
+
+    movzx eax, word [VBE_MODEINFO + 0x12]
+    mov [BOOTINFO_PHYS + BI_FB_WIDTH], eax
+    movzx eax, word [VBE_MODEINFO + 0x14]
+    mov [BOOTINFO_PHYS + BI_FB_HEIGHT], eax
+    movzx eax, word [VBE_MODEINFO + 0x10]
+    mov [BOOTINFO_PHYS + BI_FB_PITCH], eax
+    movzx eax, byte [VBE_MODEINFO + 0x19]
+    mov [BOOTINFO_PHYS + BI_FB_BPP], eax
+
+    movzx eax, byte [VBE_MODEINFO + 0x1F]
+    mov [BOOTINFO_PHYS + BI_FB_RSIZE], eax
+    movzx eax, byte [VBE_MODEINFO + 0x20]
+    mov [BOOTINFO_PHYS + BI_FB_RPOS], eax
+    movzx eax, byte [VBE_MODEINFO + 0x21]
+    mov [BOOTINFO_PHYS + BI_FB_GSIZE], eax
+    movzx eax, byte [VBE_MODEINFO + 0x22]
+    mov [BOOTINFO_PHYS + BI_FB_GPOS], eax
+    movzx eax, byte [VBE_MODEINFO + 0x23]
+    mov [BOOTINFO_PHYS + BI_FB_BSIZE], eax
+    movzx eax, byte [VBE_MODEINFO + 0x24]
+    mov [BOOTINFO_PHYS + BI_FB_BPOS], eax
+
+    mov dword [BOOTINFO_PHYS + BI_FB_AVAIL], 1
+    mov dword [BOOTINFO_PHYS + BI_TEXT_MODE], 0
+    ret
+
+.none:
+    mov dword [BOOTINFO_PHYS + BI_FB_ADDR], 0
+    mov dword [BOOTINFO_PHYS + BI_FB_ADDR + 4], 0
+    mov dword [BOOTINFO_PHYS + BI_FB_AVAIL], 0
+    mov dword [BOOTINFO_PHYS + BI_TEXT_MODE], 1
+    ret
+
+.vbe_fail:
+%ifdef POT_DEBUG
+    mov al, 'X'
+    call dbg
+%endif
+    jmp .none
+
+%ifdef POT_DEBUG
+dbg_init:
+    mov dx, 0x3FB
+    mov al, 0x80
+    out dx, al
+    mov dx, 0x3F8
+    mov al, 1
+    out dx, al
+    mov dx, 0x3F9
+    xor al, al
+    out dx, al
+    mov dx, 0x3FB
+    mov al, 3
+    out dx, al
+    mov dx, 0x3FA
+    mov al, 0xC7
+    out dx, al
+    ret
+
+; AL = character
+dbg:
+    push ax
+    push dx
+    mov ah, al
+.w:
+    mov dx, 0x3FD
+    in al, dx
+    test al, 0x20
+    jz .w
+    mov al, ah
+    mov dx, 0x3F8
+    out dx, al
+    pop dx
+    pop ax
+    ret
+
+dbg_byte:                       ; AL = byte -> two hex digits
+    push ax
+    mov al, al
+    shr al, 4
+    call dbg_nibble
+    pop ax
+    push ax
+    call dbg_nibble
+    pop ax
+    ret
+
+dbg_nibble:
+    push ax
+    and al, 0x0F
+    cmp al, 10
+    jb .digit
+    add al, 'a' - 10
+    jmp .out
+.digit:
+    add al, '0'
+.out:
+    call dbg
+    pop ax
+    ret
+
+dbg_hex16:                      ; AX -> four hex digits
+    push ax
+    mov al, ah
+    call dbg_byte
+    pop ax
+    call dbg_byte
+    ret
+%endif
+
+; ------------------------------------------------------------
+[BITS 32]
+pm_start:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, 0x7000
+
+    ; progress marker in the top-right VGA cell
+    mov byte [0xB8000 + 79*2], 'P'
+    mov byte [0xB8000 + 79*2 + 1], 0x0A
+
+    ; ---- load the kernel with ATA PIO ----
+    mov dword [load_lba], KERNEL_LBA
+    mov dword [load_dest], KERNEL_PHYS
+    mov ecx, KERNEL_SECTORS
+.load_loop:
+    mov ebx, [load_lba]
+    mov edi, [load_dest]
+    call ata_read_sector
+    cmp dword [ata_error], 0
+    jne .disk_error
+    add dword [load_dest], 512
+    inc dword [load_lba]
+    dec ecx
+    jnz .load_loop
+
+    ; ---- identity map the first 1 GiB with 2 MiB pages ----
+    mov edi, PML4_PHYS
+    xor eax, eax
+    mov ecx, 5 * 1024           ; PML4, PDPT, PD, FB PD, top PD
+    cld
+    rep stosd
+
+    mov dword [PML4_PHYS], PDPT_PHYS | 0x03
+    mov dword [PDPT_PHYS], PD_PHYS   | 0x03
+
+    mov edi, PD_PHYS
+    mov eax, 0x00000083         ; present | rw | 2 MiB page
+    mov ecx, 512
+.pd_fill:
+    mov [edi], eax
+    mov dword [edi + 4], 0
+    add eax, 0x200000
+    add edi, 8
+    dec ecx
+    jnz .pd_fill
+
+    ; ---- map the 1 GiB window that contains the framebuffer ----
+    mov eax, [BOOTINFO_PHYS + BI_FB_ADDR]
+    test eax, eax
+    jz .no_fb_map
+    shr eax, 30
+    and eax, 3
+    test eax, eax
+    jz .no_fb_map               ; index 0 is already covered by PD_PHYS
+
+    mov edx, eax
+    shl edx, 30                 ; 1 GiB-aligned base
+    or edx, 0x83
+    mov edi, FBPD_PHYS
+    mov ecx, 512
+.fbpd_fill:
+    mov [edi], edx
+    mov dword [edi + 4], 0
+    add edx, 0x200000
+    add edi, 8
+    dec ecx
+    jnz .fbpd_fill
+
+    ; PDPT[index] = FBPD_PHYS | present | rw
+    shl eax, 3
+    add eax, PDPT_PHYS
+    mov dword [eax], FBPD_PHYS | 0x03
+    mov dword [eax + 4], 0
+.no_fb_map:
+
+    ; ---- always map 0xC0000000..0xFFFFFFFF ----
+    ; That is where QEMU puts the PCI MMIO window, so the kernel can reach
+    ; the virtio-gpu registers even when there is no VBE framebuffer at all.
+    cmp dword [PDPT_PHYS + 3 * 8], 0
+    jne .top_mapped
+    mov edx, 0xC0000000 | 0x83
+    mov edi, TOPPD_PHYS
+    mov ecx, 512
+.top_fill:
+    mov [edi], edx
+    mov dword [edi + 4], 0
+    add edx, 0x200000
+    add edi, 8
+    dec ecx
+    jnz .top_fill
+    mov dword [PDPT_PHYS + 3 * 8], TOPPD_PHYS | 0x03
+    mov dword [PDPT_PHYS + 3 * 8 + 4], 0
+.top_mapped:
+
+    ; ---- boot info block ----
+    mov dword [BOOTINFO_PHYS + 0],  0x31544F50   ; 'POT1'
+    mov dword [BOOTINFO_PHYS + 4],  2
+    mov dword [BOOTINFO_PHYS + 8],  MEMMAP_PHYS
+    mov eax, [mmap_count]
+    mov [BOOTINFO_PHYS + 12], eax
+    mov dword [BOOTINFO_PHYS + 16], 24
+    mov eax, [boot_drive]
+    mov [BOOTINFO_PHYS + 20], eax
+
+    mov dword [BOOTINFO_PHYS + 24], KERNEL_PHYS
+    mov dword [BOOTINFO_PHYS + 28], 0
+    mov dword [BOOTINFO_PHYS + 32], KERNEL_SIZE
+    mov dword [BOOTINFO_PHYS + 36], 0
+    mov dword [BOOTINFO_PHYS + 40], KERNEL_PHYS
+    mov dword [BOOTINFO_PHYS + 44], 0
+    mov dword [BOOTINFO_PHYS + 48], STACK_TOP
+    mov dword [BOOTINFO_PHYS + 52], 0
+    mov dword [BOOTINFO_PHYS + 56], 0xB8000
+    mov dword [BOOTINFO_PHYS + 60], 0
+    mov dword [BOOTINFO_PHYS + 64], 80
+    mov dword [BOOTINFO_PHYS + 68], 25
+    mov dword [BOOTINFO_PHYS + 72], 0
+    mov dword [BOOTINFO_PHYS + 76], 0
+
+    ; ---- font info ----
+    mov dword [BOOTINFO_PHYS + BI_FONT_ADDR], FONT_PHYS
+    mov dword [BOOTINFO_PHYS + BI_FONT_WIDTH], 8
+    ; bytes per glyph == glyph height for an 8xN ROM font; DL is unreliable
+    movzx eax, word [font_size]
+    test eax, eax
+    jnz .font_ok
+    mov eax, 16
+.font_ok:
+    mov [BOOTINFO_PHYS + BI_FONT_HEIGHT], eax
+
+    ; ---- enable long mode ----
+    mov eax, cr4
+    or eax, 0x20                ; PAE
+    mov cr4, eax
+
+    mov ecx, 0xC0000080         ; EFER
+    rdmsr
+    or eax, 0x100               ; LME
+    wrmsr
+
+    mov eax, PML4_PHYS
+    mov cr3, eax
+
+    mov eax, cr0
+    or eax, 0x80000001          ; PG | PE
+    mov cr0, eax
+
+    jmp 0x18:long_mode
+
+.disk_error:
+    mov byte [0xB8000 + 79*2], 'E'
+    mov byte [0xB8000 + 79*2 + 1], 0x0C
+.hang32:
+    cli
+    hlt
+    jmp .hang32
+
+; ------------------------------------------------------------
+; ATA PIO: read one 512-byte sector
+;   EBX = LBA, EDI = destination linear address
+; ------------------------------------------------------------
+ata_read_sector:
+    pushad
+    pushfd
+    cli
+
+    ; wait for BSY to clear
+    mov dx, 0x1F7
+    mov ecx, 0x400000
+.wait_bsy:
+    in al, dx
+    test al, 0x80
+    jz .ready
+    loop .wait_bsy
+    jmp .error
+.ready:
+    ; select master, LBA mode, high LBA bits
+    mov eax, ebx
+    shr eax, 24
+    and al, 0x0F
+    or al, 0xE0
+    mov dx, 0x1F6
+    out dx, al
+    ; 400 ns delay
+    mov dx, 0x1F7
+    in al, dx
+    in al, dx
+    in al, dx
+    in al, dx
+
+    mov dx, 0x1F2
+    mov al, 1
+    out dx, al
+    mov eax, ebx
+    mov dx, 0x1F3
+    out dx, al
+    shr eax, 8
+    mov dx, 0x1F4
+    out dx, al
+    shr eax, 8
+    mov dx, 0x1F5
+    out dx, al
+
+    mov dx, 0x1F7
+    mov al, 0x20
+    out dx, al
+
+    mov ecx, 0x400000
+.wait_drq:
+    in al, dx
+    test al, 0x80
+    jnz .next
+    test al, 0x01
+    jnz .error
+    test al, 0x08
+    jnz .read
+.next:
+    loop .wait_drq
+    jmp .error
+
+.read:
+    mov dx, 0x1F0
+    mov ecx, 256                ; 32-bit address size -> REP uses ECX
+    cld
+    rep insw
+    popfd
+    popad
+    ret
+
+.error:
+    mov dword [ata_error], 1
+    popfd
+    popad
+    ret
+
+; ------------------------------------------------------------
+[BITS 64]
+long_mode:
+    mov ax, 0x20
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov rsp, STACK_TOP
+    xor rbp, rbp
+    mov rdi, BOOTINFO_PHYS
+    mov rax, KERNEL_PHYS
+    jmp rax
+
+; ------------------------------------------------------------
+[BITS 16]
+; SI = zero terminated string
+print:
+    lodsb
+    test al, al
+    jz .done
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    jmp print
+.done:
+    ret
+
+clear_screen:
+    mov ax, 0x0003
+    int 0x10
+    ret
+
+; ------------------------------------------------------------
+align 8
+gdt:
+    dq 0x0000000000000000       ; 0x00 null
+    ; 0x08 32-bit code
+    dw 0xFFFF, 0x0000
+    db 0x00, 0x9A, 0xCF, 0x00
+    ; 0x10 32-bit data
+    dw 0xFFFF, 0x0000
+    db 0x00, 0x92, 0xCF, 0x00
+    ; 0x18 64-bit code
+    dw 0xFFFF, 0x0000
+    db 0x00, 0x9A, 0xAF, 0x00
+    ; 0x20 64-bit data
+    dw 0xFFFF, 0x0000
+    db 0x00, 0x92, 0xCF, 0x00
+gdt_end:
+
+gdtr:
+    dw gdt_end - gdt - 1
+    dd gdt
+
+boot_drive  dd 0
+mmap_count  dw 0
+ata_error   dd 0
+load_lba    dd 0
+load_dest   dd 0
+
+font_ok     db 0
+font_size   dw 0
+font_rows   db 0
+copy_len    dw 0
+
+vbe_mode    dw 0xFFFF
+cur_mode    dw 0
+scan_count  dw 0
+best_area   dd 0
+
+msg_stage2  db 'PotLoader: stage2', 13, 10, 0
+msg_a20     db 'A20 enabled', 13, 10, 0
+msg_e820    db 'E820 collected', 13, 10, 0
+
+times (32*512)-($-$$) db 0
