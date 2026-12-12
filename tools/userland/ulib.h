@@ -67,6 +67,11 @@ typedef long long          i64;
 #define SYS_ACCEPT4    288
 #define SYS_SETSOCKOPT 54
 #define SYS_GETSOCKOPT 55
+#define SYS_RT_SIGACTION 13
+#define SYS_RT_SIGPROCMASK 14
+#define SYS_RT_SIGRETURN 15
+#define SYS_KILL         62
+#define SYS_TGKILL       234
 
 #define O_RDONLY    0
 #define O_WRONLY    1
@@ -504,6 +509,54 @@ static inline int ugetpeername(int fd, user_sockaddr_in_t *addr, u32 *len)
 static inline int uioctl(int fd, u64 req, void *arg)
 {
     return (int)sys3(SYS_IOCTL, (u64)fd, req, (u64)arg);
+}
+
+/* --- minimal signals (batch 8) --- */
+#define SIG_DFL  ((void *)0)
+#define SIG_IGN  ((void *)1)
+#define SIG_BLOCK   0
+#define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+#define SA_RESETHAND_U 0x80000000ULL
+
+typedef struct {
+    void *handler;
+    u64 flags;
+    void *restorer;
+    u64 mask;
+} user_sigaction_t;
+
+/* Trampoline every caught handler returns into: at that point RSP points
+ * at the saved ucontext, which rt_sigreturn expects in RDI. Keep this
+ * exact shape; the kernel builds its signal frame around it. */
+__attribute__((naked)) static void usig_restorer(void)
+{
+    __asm__ volatile(
+        "mov %rsp, %rdi\n\t"
+        "mov $15, %rax\n\t"           /* SYS_RT_SIGRETURN */
+        "syscall\n\t"
+        "ud2\n\t");
+}
+
+static inline i64 usigaction(int signo, user_sigaction_t *act,
+                             user_sigaction_t *old)
+{
+    if (act && act->handler != SIG_DFL && act->handler != SIG_IGN &&
+        !act->restorer) {
+        act->restorer = (void *)usig_restorer;
+    }
+    return sys6(SYS_RT_SIGACTION, (u64)signo, (u64)act, (u64)old, 8, 0, 0);
+}
+
+static inline i64 usigprocmask(int how, u64 setmask, u64 *oldmask)
+{
+    return sys6(SYS_RT_SIGPROCMASK, (u64)how, (u64)&setmask, (u64)oldmask,
+                8, 0, 0);
+}
+
+static inline i64 ukill(i64 pid, int signo)
+{
+    return sys2(SYS_KILL, (u64)pid, (u64)signo);
 }
 
 static inline i64 ufork(void)

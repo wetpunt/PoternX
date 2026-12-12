@@ -2,6 +2,14 @@
 #include "ulib.h"
 
 static int g_value = 5;
+static volatile int g_sig_seen;
+
+static void proc_sig_handler(int signo, void *info, void *ctx)
+{
+    (void)info;
+    (void)ctx;
+    if (signo == 10) g_sig_seen++;
+}
 
 static void fail(const char *what)
 {
@@ -293,6 +301,55 @@ void _start(void)
             fail("pipe vector blocking");
         }
         uputs("pipe: vector blocking ok\n");
+    }
+
+    /* Signals: a child that resets SIGUSR1 to SIG_DFL and raises it dies
+     * by the signal (wait status low 7 bits), and a caught signal aborts
+     * the parent's blocked pipe read with -EINTR. */
+    {
+        pid = ufork();
+        if (pid < 0) fail("fork signal child");
+        if (pid == 0) {
+            user_sigaction_t dfl;
+            dfl.handler = SIG_DFL;
+            dfl.flags = 0;
+            dfl.restorer = 0;
+            dfl.mask = 0;
+            if (usigaction(10, &dfl, 0) != 0) uexit(41);
+            if (ukill(ugetpid(), 10) != 0) uexit(42);
+            uexit(43);                  /* only if SIGUSR1 was ignored */
+        }
+        got = uwait4(pid, &st);
+        if (got != pid || (st & 0x7f) != 10) fail("signal death status");
+        uputs("signals: default kill ok\n");
+
+        int ipf[2];
+        if (upipe(ipf) != 0) fail("eintr pipe create");
+        user_sigaction_t sa9;
+        sa9.handler = (void *)proc_sig_handler;
+        sa9.flags = 0;
+        sa9.restorer = 0;
+        sa9.mask = 0;
+        if (usigaction(10, &sa9, 0) != 0) fail("eintr sigaction");
+        i64 self = ugetpid();
+        pid = ufork();
+        if (pid < 0) fail("fork eintr child");
+        if (pid == 0) {
+            if (ukill(self, 10) != 0) uexit(51);
+            if (uwrite(ipf[1], "z", 1) != 1) uexit(52);
+            uexit(0);
+        }
+        char zb = 0;
+        i64 rn = uread(ipf[0], &zb, 1);      /* interrupted by SIGUSR1 */
+        if (rn != -4 || g_sig_seen < 1) fail("blocked read EINTR");
+        rn = uread(ipf[0], &zb, 1);
+        got = uwait4(pid, &st);
+        uclose(ipf[0]);
+        uclose(ipf[1]);
+        if (rn != 1 || zb != 'z' || got != pid || status_code(st) != 0) {
+            fail("read after EINTR");
+        }
+        uputs("signals: blocked read EINTR ok\n");
     }
 
     uputs("process model ok\n");

@@ -22,6 +22,7 @@ global syscall_entry
 global user_resume
 global kernel_return
 global g_user_rsp
+global g_user_rip
 extern syscall_dispatch
 
 ; rdi = ELF entry point, rsi = initial user RSP

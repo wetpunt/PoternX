@@ -91,6 +91,11 @@
 #define SYS_PWRITE64      18
 #define SYS_FCNTL         72
 #define SYS_PIPE2         293
+#define SYS_RT_SIGACTION  13
+#define SYS_RT_SIGPROCMASK 14
+#define SYS_RT_SIGRETURN  15
+#define SYS_KILL          62
+#define SYS_TGKILL        234
 
 #define AF_INET           2
 #define SOCK_STREAM       1
@@ -343,6 +348,18 @@ typedef struct {
     u64 clear_tid;
     u64 robust_list;
     user_map_t maps[USER_MAP_MAX];
+    /* Minimal signals (batch 8): dispositions are 0 = SIG_DFL, 1 = SIG_IGN,
+     * anything else is a user handler address. Delivery happens on syscall
+     * boundaries only (handlers are invoked from the dispatch wrapper). */
+    u64 sig_handlers[65];
+    u64 sig_restorer[65];
+    u64 sig_saflags[65];
+    u64 sig_samask[65];
+    u64 sig_pending;                  /* bit (signo-1) */
+    u64 sig_blocked;
+    int sig_sender;                   /* pid that sent the latest signal */
+    int sig_restart_blocked;          /* woken from a blocking syscall */
+    int exit_signal;                  /* terminating signal, 0 = exited */
 } user_proc_t;
 
 static user_open_t g_user_open[USERFS_MAX_OFDS];
@@ -2039,7 +2056,10 @@ static i64 user_pipe_write_nb(user_pipe_t *pipe, u64 buf, u64 count, int *again)
 {
     if (count == 0) return 0;
     if (!user_range_ok(buf, count)) return -14;
-    if (pipe->readers == 0) return -13;     /* -EPIPE */
+    if (pipe->readers == 0) {               /* -EPIPE, and SIGPIPE */
+        if (g_current) g_current->sig_pending |= (1ULL << (13 - 1));
+        return -13;
+    }
     u32 space = USER_PIPE_CAP - pipe->count;
     if (space == 0) { *again = 1; return 0; }
     u64 n = count < space ? count : space;
@@ -2066,7 +2086,10 @@ static i64 user_pipe_write(user_pipe_t *pipe, u64 buf, u64 count)
     if (count == 0 || !user_range_ok(buf, count)) {
         return count == 0 ? 0 : -14;
     }
-    if (pipe->readers == 0) return -13;     /* -EPIPE */
+    if (pipe->readers == 0) {               /* -EPIPE, and SIGPIPE */
+        if (g_current) g_current->sig_pending |= (1ULL << (13 - 1));
+        return -13;
+    }
     u32 space = USER_PIPE_CAP - pipe->count;
     if (space == 0 || (count <= USER_PIPE_CAP && space < count)) {
         user_block_current();               /* restarted when space appears */
@@ -2460,7 +2483,10 @@ static i64 sys_writev(u64 fd, u64 iov_addr, u64 iovcnt)
         if (!pipe->used) return -9;
         u64 req = 0;
         for (i64 i = 0; i < cnt; i++) req += iov[i].iov_len;
-        if (pipe->readers == 0) return -13;         /* -EPIPE */
+        if (pipe->readers == 0) {                   /* -EPIPE, and SIGPIPE */
+            if (g_current) g_current->sig_pending |= (1ULL << (13 - 1));
+            return -13;
+        }
         /* Small vector writes are all-or-block, like write(): block before
          * writing anything (restart-safe), never mid-vector. */
         if (req <= USER_PIPE_CAP &&
@@ -3261,6 +3287,7 @@ static void user_block_current(void)
     p->user_rsp = g_user_rsp;
     p->user_rip = f->rcx - 2;           /* restart the 2-byte SYSCALL */
     p->user_rflags = f->r11;
+    p->sig_restart_blocked = 1;       /* resumable via the SYSCALL restart */
     p->state = PROC_BLOCKED;
 
     user_proc_t *next = proc_pick();
@@ -3330,6 +3357,13 @@ static void proc_exit(int status)
     proc_switch_to(next);
 }
 
+/* Never returns: terminate the current process by a signal. */
+static void proc_die_signal(int signo)
+{
+    g_current->exit_signal = signo;
+    proc_exit(128 + signo);
+}
+
 static i64 sys_fork(void)
 {
     user_proc_t *parent = g_current;
@@ -3364,6 +3398,16 @@ static i64 sys_fork(void)
     child->brk = parent->brk;
     child->mmap_floor = parent->mmap_floor;
     memcpy(child->maps, parent->maps, sizeof(child->maps));
+    /* Signals: dispositions and mask are inherited, pending is cleared. */
+    memcpy(child->sig_handlers, parent->sig_handlers,
+           sizeof(child->sig_handlers));
+    memcpy(child->sig_restorer, parent->sig_restorer,
+           sizeof(child->sig_restorer));
+    memcpy(child->sig_saflags, parent->sig_saflags,
+           sizeof(child->sig_saflags));
+    memcpy(child->sig_samask, parent->sig_samask, sizeof(child->sig_samask));
+    child->sig_blocked = parent->sig_blocked;
+    child->sig_pending = 0;
     child->fs_base = parent->fs_base;
     child->clear_tid = 0;
     child->robust_list = 0;
@@ -3450,6 +3494,13 @@ static i64 sys_execve(u64 path_addr)
     /* The old image has been replaced: drop its map records. */
     memset(g_current->maps, 0, sizeof(g_current->maps));
 
+    /* Caught signals reset to SIG_DFL across execve; ignored ones and the
+     * blocked mask survive, pending signals are dropped. */
+    for (int s = 1; s <= 64; s++) {
+        if (g_current->sig_handlers[s] > 1) g_current->sig_handlers[s] = 0;
+    }
+    g_current->sig_pending = 0;
+
     /* Close close-on-exec descriptors, like Linux execve(). */
     for (int fd = 0; fd < USERFS_MAX_FDS; fd++) {
         if (g_user_files[fd].used && g_user_files[fd].cloexec) {
@@ -3489,7 +3540,9 @@ static i64 sys_wait4(i64 pid, u64 status_addr, u64 options)
             i64 rpid = c->pid;
             int st = c->exit_status;
             if (status_addr) {
-                *(int *)(uintptr_t)status_addr = (st & 0xff) << 8;
+                *(int *)(uintptr_t)status_addr = c->exit_signal
+                    ? (c->exit_signal & 0x7f)
+                    : ((st & 0xff) << 8);
             }
             proc_release_window(c);
             memset(c, 0, sizeof(*c));
@@ -3501,9 +3554,209 @@ static i64 sys_wait4(i64 pid, u64 status_addr, u64 options)
     }
 }
 
-i64 syscall_dispatch(syscall_frame_t *f)
+/* ------------------------------------------------------------------ */
+/* Minimal signals (batch 8)                                           */
+/*                                                                     */
+/* Delivery happens only on syscall boundaries, in the dispatch       */
+/* wrapper: after a syscall returns, and when a blocked syscall is    */
+/* restarted (then it aborts with -EINTR). A caught signal runs its   */
+/* handler with (signo, siginfo, ucontext) on a frame built on the    */
+/* user stack; the handler returns through the SA_RESTORER trampoline */
+/* into rt_sigreturn, which restores the interrupted context. There   */
+/* is no job control: SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU are dropped.    */
+/* ------------------------------------------------------------------ */
+
+extern u64 g_user_rip;                /* set by syscall_entry */
+
+#define SIG_UNBLOCKABLE ((1ULL << (9 - 1)) | (1ULL << (19 - 1)))
+#define SA_RESETHAND_L  0x80000000ULL
+
+typedef struct {                      /* struct kernel_sigaction */
+    u64 handler;                      /* 0 = SIG_DFL, 1 = SIG_IGN */
+    u64 flags;
+    u64 restorer;
+    u64 mask;
+} user_sigaction_t;
+
+typedef struct {                      /* saved interrupted context */
+    u64 regs[15];                     /* syscall_frame_t order (r15..rax) */
+    u64 rip;
+    u64 rsp;
+    u64 rflags;
+    u64 mask;
+} user_ucontext_t;
+
+static int sig_default_ignored(int signo)
 {
-    g_active_frame = f;
+    switch (signo) {
+    case 17: /* SIGCHLD */
+    case 18: /* SIGCONT */
+    case 19: /* SIGSTOP (no job control in this kernel) */
+    case 20: /* SIGTSTP */
+    case 21: /* SIGTTIN */
+    case 22: /* SIGTTOU */
+    case 23: /* SIGURG */
+    case 28: /* SIGWINCH */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int sig_pick(user_proc_t *p)
+{
+    u64 avail = (p->sig_pending & ~p->sig_blocked) |
+                (p->sig_pending & SIG_UNBLOCKABLE);
+    if (!avail) return 0;
+    int signo = 1;
+    while ((avail & 1ULL) == 0) { avail >>= 1; signo++; }
+    return signo;
+}
+
+static int sig_deliver_handler(syscall_frame_t *f, int signo, i64 ctx_rax)
+{
+    user_proc_t *p = g_current;
+    u64 handler = p->sig_handlers[signo];
+
+    u64 base = (g_user_rsp - 8u - sizeof(user_ucontext_t) - 128u) & ~15ULL;
+    if (!user_range_ok(base, 8u + sizeof(user_ucontext_t) + 128u)) {
+        proc_die_signal(11);          /* SIGSEGV: signal frame no fit */
+    }
+    u64 *ret_slot = (u64 *)(uintptr_t)base;
+    *ret_slot = p->sig_restorer[signo];   /* SA_RESTORER trampoline */
+    user_ucontext_t *ctx = (user_ucontext_t *)(uintptr_t)(base + 8u);
+    u8 *si = (u8 *)ctx + sizeof(*ctx);
+
+    memcpy(ctx->regs, f, sizeof(ctx->regs));
+    ctx->regs[14] = (u64)ctx_rax;     /* interrupted syscall result */
+    ctx->rip = f->rcx;
+    ctx->rsp = g_user_rsp;
+    ctx->rflags = f->r11;
+    ctx->mask = p->sig_blocked;
+
+    memset(si, 0, 128);
+    *(int *)(uintptr_t)si = signo;
+    *(int *)(uintptr_t)(si + 8) = -1; /* si_code = SI_USER */
+    *(int *)(uintptr_t)(si + 16) = p->sig_sender;
+
+    p->sig_blocked |= (1ULL << (signo - 1)) | p->sig_samask[signo];
+    p->sig_blocked &= ~SIG_UNBLOCKABLE;
+    if (p->sig_saflags[signo] & SA_RESETHAND_L) {
+        p->sig_handlers[signo] = 0;
+    }
+
+    f->rdi = (u64)signo;
+    f->rsi = (u64)(uintptr_t)si;
+    f->rdx = (u64)(uintptr_t)ctx;
+    g_user_rsp = base;
+    g_user_rip = handler;
+    return 1;
+}
+
+/* Handle every pending signal that may run now. Returns 1 when a
+ * handler frame was installed; default termination never returns. */
+static int sig_boundary(syscall_frame_t *f, i64 ctx_rax)
+{
+    user_proc_t *p = g_current;
+    if (!p) return 0;
+    for (;;) {
+        int signo = sig_pick(p);
+        if (!signo) return 0;
+        u64 h = p->sig_handlers[signo];
+        p->sig_pending &= ~(1ULL << (signo - 1));
+        if (signo == 9) proc_die_signal(signo);       /* SIGKILL */
+        if (signo == 19) continue;                    /* SIGSTOP: dropped */
+        if (h == 1) continue;                         /* SIG_IGN */
+        if (h == 0) {
+            if (sig_default_ignored(signo)) continue;
+            proc_die_signal(signo);
+        }
+        return sig_deliver_handler(f, signo, ctx_rax);
+    }
+}
+
+static i64 sys_rt_sigaction(i64 signo, u64 act_addr, u64 old_addr,
+                            u64 sigsetsize)
+{
+    if (signo < 1 || signo > 64) return -22;          /* -EINVAL */
+    if (sigsetsize != 8) return -22;
+    user_proc_t *p = g_current;
+    if (old_addr) {
+        if (!user_range_ok(old_addr, sizeof(user_sigaction_t))) return -14;
+        user_sigaction_t *o = (user_sigaction_t *)(uintptr_t)old_addr;
+        o->handler = p->sig_handlers[signo];
+        o->flags = p->sig_saflags[signo];
+        o->restorer = p->sig_restorer[signo];
+        o->mask = p->sig_blocked;
+    }
+    if (!act_addr) return 0;
+    if (!user_range_ok(act_addr, sizeof(user_sigaction_t))) return -14;
+    if (signo == 9 || signo == 19) return 0;          /* cannot be caught */
+    const user_sigaction_t *a =
+        (const user_sigaction_t *)(uintptr_t)act_addr;
+    p->sig_handlers[signo] = a->handler;
+    p->sig_saflags[signo] = a->flags;
+    p->sig_restorer[signo] = a->restorer;
+    p->sig_samask[signo] = a->mask & ~SIG_UNBLOCKABLE;
+    return 0;
+}
+
+static i64 sys_rt_sigprocmask(i64 how, u64 set_addr, u64 old_addr,
+                              u64 sigsetsize)
+{
+    if (sigsetsize != 8) return -22;
+    if (how < 0 || how > 2) return -22;               /* BLOCK/UNBLOCK/SETMASK */
+    user_proc_t *p = g_current;
+    if (old_addr) {
+        if (!user_range_ok(old_addr, sizeof(u64))) return -14;
+        *(u64 *)(uintptr_t)old_addr = p->sig_blocked;
+    }
+    if (set_addr) {
+        if (!user_range_ok(set_addr, sizeof(u64))) return -14;
+        u64 want = *(const u64 *)(uintptr_t)set_addr;
+        u64 cur = p->sig_blocked;
+        if (how == 0) cur |= want;
+        else if (how == 1) cur &= ~want;
+        else cur = want;
+        p->sig_blocked = cur & ~SIG_UNBLOCKABLE;
+    }
+    return 0;
+}
+
+static i64 sys_rt_sigreturn(syscall_frame_t *f, u64 ctx_addr)
+{
+    if (!user_range_ok(ctx_addr, sizeof(user_ucontext_t))) return -14;
+    user_ucontext_t *ctx = (user_ucontext_t *)(uintptr_t)ctx_addr;
+    memcpy(f, ctx->regs, sizeof(ctx->regs));
+    g_user_rsp = ctx->rsp;
+    g_user_rip = ctx->rip;
+    g_current->sig_blocked = ctx->mask & ~SIG_UNBLOCKABLE;
+    g_current->sig_restart_blocked = 0;
+    return (i64)ctx->regs[14];
+}
+
+static i64 sys_kill(i64 pid, i64 signo)
+{
+    if (signo < 0 || signo > 64) return -22;          /* -EINVAL */
+    int any = 0;
+    for (int i = 0; i < PROC_MAX; i++) {
+        user_proc_t *t = &g_procs[i];
+        if (t->state == 0) continue;
+        if (pid > 0 && t->pid != (int)pid) continue;
+        if (pid == 0 && t != g_current) continue;     /* no pgrps: self */
+        if (pid == -1 && t == g_current) continue;
+        any = 1;
+        if (signo) {
+            t->sig_pending |= 1ULL << (signo - 1);
+            t->sig_sender = g_current->pid;
+            if (t->state == PROC_BLOCKED) t->state = PROC_READY;
+        }
+    }
+    return any ? 0 : -3;                              /* -ESRCH */
+}
+
+static i64 syscall_dispatch_inner(syscall_frame_t *f)
+{
     switch (f->rax) {
     case SYS_SOCKET:
         return sys_socket(f->rdi, f->rsi, f->rdx);
@@ -3667,9 +3920,44 @@ i64 syscall_dispatch(syscall_frame_t *f)
         proc_exit((int)f->rdi);
         return 0;                       /* not reached */
 
+    case SYS_RT_SIGACTION:
+        return sys_rt_sigaction((i64)f->rdi, f->rsi, f->rdx, f->r10);
+    case SYS_RT_SIGPROCMASK:
+        return sys_rt_sigprocmask((i64)f->rdi, f->rsi, f->rdx, f->r10);
+    case SYS_RT_SIGRETURN:
+        return sys_rt_sigreturn(f, f->rdi);
+    case SYS_KILL:
+        return sys_kill((i64)f->rdi, (i64)f->rsi);
+    case SYS_TGKILL:
+        return sys_kill((i64)f->rsi, (i64)f->rdx);
+
     default:
         return -38;                     /* -ENOSYS */
     }
+}
+
+/* Signal delivery wraps every syscall: a signal that woke a blocked
+ * syscall aborts it with -EINTR before it re-runs, and any signal left
+ * pending by the completed syscall is handled before returning to
+ * ring 3. Blocking syscalls never return through here (they restart
+ * the SYSCALL instruction when resumed), so the entry check above is
+ * the only place that hooks a wakeup. */
+i64 syscall_dispatch(syscall_frame_t *f)
+{
+    g_active_frame = f;
+    user_proc_t *p = g_current;
+
+    if (p && (i64)f->rax != SYS_RT_SIGRETURN && p->sig_restart_blocked) {
+        p->sig_restart_blocked = 0;
+        if (sig_boundary(f, -4)) return 0;    /* handler entered */
+    }
+
+    i64 r = syscall_dispatch_inner(f);
+
+    if (p && g_current == p) {
+        sig_boundary(f, r);                   /* may enter a handler */
+    }
+    return r;
 }
 
 /* Copy PT_LOAD segments into the reserved user window. */

@@ -79,6 +79,15 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   LBA 4672. A legacy v2 snapshot (128-sector slots, 1 KiB files) is still
   found at boot and migrated to the new format on the next save; the
   regression stamps a v2 fixture into the image to prove it.
+- **ABI batch 8 (main, after 1.3).** Minimal signals: `rt_sigaction`,
+  `rt_sigprocmask`, `rt_sigreturn`, `kill` and `tgkill`. Caught signals run
+  their handler on a frame built on the user stack and return through the
+  `SA_RESTORER` trampoline; delivery happens on syscall boundaries only,
+  a signal that wakes a blocked syscall aborts it with `-EINTR`, writes to
+  a readerless pipe raise `SIGPIPE`, and death by signal is reported in the
+  low 7 bits of the `wait4` status. There is no job control
+  (`SIGSTOP`/`SIGTSTP` are dropped) and no process groups (`kill(pid 0)`
+  means self).
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -92,7 +101,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   and a v2 snapshot is migrated automatically.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 106 checks, 0 failures, and
+- **Verified offline.** `make test` reports 109 checks, 0 failures, and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -386,8 +395,9 @@ Implemented Linux syscall numbers: `read`, `write`, `open`, `close`,
 (`TIOCGWINSZ` on stdio, `ENOTTY` otherwise), `arch_prctl`, `set_tid_address`,
 `set_robust_list`, `rseq`, `readv`, `writev`, `pread64`, `pwrite64`, `pipe2`,
 `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`,
-`F_SETFL`), `bind`, `listen`, `accept`, `accept4`, `setsockopt` and
-`getsockopt`.
+`F_SETFL`), `bind`, `listen`, `accept`, `accept4`, `setsockopt`,
+`getsockopt`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`
+and `tgkill`.
 The generated files in `tools/userland/fs` seed a small writable RAM fs.
 `runelf writefile` creates `/notes.txt`, `runelf cat` reads it back and
 `runelf ls` lists the root through `getdents64`. Files are capped at 4 KiB

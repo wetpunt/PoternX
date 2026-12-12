@@ -24,6 +24,17 @@ static void fail(const char *what)
     for (;;) __asm__ volatile("hlt");
 }
 
+static volatile int sig_count;
+static volatile int sig_last;
+
+static void sig_handler8(int signo, void *info, void *ctx)
+{
+    (void)info;
+    (void)ctx;
+    sig_count++;
+    sig_last = signo;
+}
+
 static int bytes_are(const u8 *p, const char *want, u64 n)
 {
     for (u64 i = 0; i < n; i++) {
@@ -345,6 +356,35 @@ void _start(void)
         uclose(bfd);
         uunlink("/big7.txt");
         uputs("userfs: 3 KiB file ok\n");
+    }
+
+    /* --- ABI batch 8: minimal signals --- */
+    {
+        user_sigaction_t sa8;
+        sa8.handler = (void *)sig_handler8;
+        sa8.flags = 0;
+        sa8.restorer = 0;
+        sa8.mask = 0;
+        if (usigaction(10, &sa8, 0) != 0) fail("sigaction install");
+        if (ukill(ugetpid(), 10) != 0) fail("kill self");
+        if (sig_count != 1 || sig_last != 10) fail("signal handler run");
+
+        u64 oldm8;
+        if (usigprocmask(SIG_BLOCK, 1ULL << (10 - 1), &oldm8) != 0) {
+            fail("sigprocmask block");
+        }
+        if (ukill(ugetpid(), 10) != 0) fail("kill blocked self");
+        if (sig_count != 1) fail("blocked signal delivered early");
+        if (usigprocmask(SIG_UNBLOCK, 1ULL << (10 - 1), 0) != 0) {
+            fail("sigprocmask unblock");
+        }
+        if (sig_count != 2) fail("unblocked signal not delivered");
+
+        sa8.handler = SIG_IGN;
+        if (usigaction(12, &sa8, 0) != 0) fail("sigaction ignore");
+        if (ukill(ugetpid(), 12) != 0) fail("kill ignored self");
+        if (sig_count != 2) fail("ignored signal ran handler");
+        uputs("signals: handler + block ok\n");
     }
 
     uputs("abi4 ok\n");
