@@ -3,7 +3,7 @@
 ;  - collects the BIOS E820 memory map
 ;  - grabs the 8x16 VGA font for the kernel's graphics console
 ;  - selects a VBE linear framebuffer mode (if available)
-;  - enables A20, loads the kernel with ATA PIO
+;  - enables A20, loads the kernel via AHCI DMA (SATA) or ATA PIO
 ;  - builds identity page tables (first GiB, the framebuffer GiB and the
 ;    0xC0000000..0xFFFFFFFF PCI MMIO window used by virtio-gpu)
 ;  - enters x86-64 long mode and passes a boot info block
@@ -32,6 +32,11 @@ VBE_CTRL        equ 0x5800       ; VBE controller info (512 bytes)
 FONT_PHYS       equ 0x6000       ; 96 glyphs x bytes-per-char
 VBE_MODEINFO    equ 0x6C00       ; VBE mode info block (256 bytes)
 STACK_TOP       equ 0x90000
+; AHCI DMA work areas (free RAM below the page tables at 0x70000)
+AHCI_CMDLIST    equ 0x10000
+AHCI_FIS        equ 0x11000
+AHCI_CMDTAB     equ 0x12000
+AHCI_PROBE      equ 0x14000
 
 ; boot info offsets
 BI_FB_ADDR      equ 80
@@ -443,7 +448,17 @@ pm_start:
     mov byte [0xB8000 + 79*2], 'P'
     mov byte [0xB8000 + 79*2 + 1], 0x0A
 
-    ; ---- load the kernel with ATA PIO ----
+    ; ---- load the kernel: AHCI DMA when a SATA controller and disk
+    ; are present (SATA-only boots), otherwise the original ATA PIO.
+    ; An AHCI read failure restarts the whole load over PIO. ----
+%ifdef POT_DEBUG
+    mov al, 'A'
+    call dbg32
+%endif
+    call ahci_try_init
+    cmp dword [ahci_ok], 1
+    je .ahci_load
+.pio_load:
     mov dword [load_lba], KERNEL_LBA
     mov dword [load_dest], KERNEL_PHYS
     mov ecx, KERNEL_SECTORS
@@ -457,6 +472,30 @@ pm_start:
     inc dword [load_lba]
     dec ecx
     jnz .load_loop
+    jmp .loaded
+.ahci_load:
+%ifdef POT_DEBUG
+    mov al, 'L'
+    call dbg32
+%endif
+    mov dword [load_lba], KERNEL_LBA
+    mov dword [load_dest], KERNEL_PHYS
+    mov ecx, KERNEL_SECTORS
+.ahci_loop:
+    mov ebx, [load_lba]
+    mov edi, [load_dest]
+    call ahci_read_sector
+    cmp dword [ahci_error], 0
+    jne .pio_load
+    add dword [load_dest], 512
+    inc dword [load_lba]
+    dec ecx
+    jnz .ahci_loop
+.loaded:
+%ifdef POT_DEBUG
+    mov al, 'K'
+    call dbg32
+%endif
 
     ; ---- identity map the first 1 GiB with 2 MiB pages ----
     mov edi, PML4_PHYS
@@ -589,6 +628,460 @@ pm_start:
     cli
     hlt
     jmp .hang32
+
+%ifdef POT_DEBUG
+; AL = char -> serial.  32-bit twin of dbg (which lives in the
+; 16-bit part); preserves eax/edx.
+dbg32:
+    push eax
+    push edx
+    mov ah, al
+.w:
+    mov dx, 0x3FD
+    in al, dx
+    test al, 0x20
+    jz .w
+    mov al, ah
+    mov dx, 0x3F8
+    out dx, al
+    pop edx
+    pop eax
+    ret
+
+; EAX = value -> 8 hex digits on serial, preserves eax/edx/ecx
+dbg32_hex32:
+    push eax
+    push edx
+    push ecx
+    mov ecx, 8
+.hx:
+    rol eax, 4
+    mov edx, eax
+    and edx, 0x0F
+    cmp edx, 10
+    jb .hd
+    add edx, 'a' - 10
+    jmp .ho
+.hd:
+    add edx, '0'
+.ho:
+    push eax
+    mov eax, edx
+    call dbg32
+    pop eax
+    dec ecx
+    jnz .hx
+    pop ecx
+    pop edx
+    pop eax
+    ret
+%endif
+
+; ------------------------------------------------------------
+; AHCI (SATA DMA) kernel loader, polled, slot 0 only.  Mirrors the
+; register sequence of the kernel driver (PoternX_Kernel/src/ahci.c)
+; but with fixed work buffers in low RAM and no IDENTIFY: showing a
+; SATA signature on a present port is enough to trust READ DMA EXT.
+; ------------------------------------------------------------
+
+; EAX = PCI config dword at [cfg_bus]:[cfg_dev].[cfg_func] + [cfg_reg]
+pci_cfg_read32:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    mov eax, [cfg_bus]
+    shl eax, 16
+    mov ebx, [cfg_dev]
+    shl ebx, 11
+    or eax, ebx
+    mov ebx, [cfg_func]
+    shl ebx, 8
+    or eax, ebx
+    or eax, [cfg_reg]
+    or eax, 0x80000000
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; PCI config dword write: EDX = value, preserves all registers
+pci_cfg_write32:
+    push eax
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    mov eax, [cfg_bus]
+    shl eax, 16
+    mov ebx, [cfg_dev]
+    shl ebx, 11
+    or eax, ebx
+    mov ebx, [cfg_func]
+    shl ebx, 8
+    or eax, ebx
+    or eax, [cfg_reg]
+    or eax, 0x80000000
+    mov ebx, edx                          ; value survives the dx loads
+    mov dx, 0xCF8
+    out dx, eax
+    mov eax, ebx
+    mov dx, 0xCFC
+    out dx, eax
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    ret
+
+; Scan all bus/dev/func for PCI class 0x010601 (SATA AHCI).
+; On success [ahci_found]=1, [ahci_abar]=BAR5, device enabled.
+ahci_find:
+    pushad
+    pushfd
+    mov dword [cfg_bus], 0
+.bus_loop:
+    mov dword [cfg_dev], 0
+.dev_loop:
+    mov dword [cfg_func], 0
+.func_loop:
+    mov dword [cfg_reg], 8
+    call pci_cfg_read32
+    shr eax, 16
+    cmp eax, 0x0106
+    je .found
+    inc dword [cfg_func]
+    cmp dword [cfg_func], 8
+    jb .func_loop
+    inc dword [cfg_dev]
+    cmp dword [cfg_dev], 32
+    jb .dev_loop
+    inc dword [cfg_bus]
+    cmp dword [cfg_bus], 256
+    jb .bus_loop
+    jmp .done
+.found:
+    mov dword [cfg_reg], 4
+    call pci_cfg_read32
+    or eax, 0x06                        ; memory space + bus master
+    mov edx, eax
+    call pci_cfg_write32
+    mov dword [cfg_reg], 0x24           ; BAR5
+    call pci_cfg_read32
+    and eax, 0xFFFFF000
+    mov [ahci_abar], eax
+    test eax, eax
+    jz .next_func
+    mov dword [ahci_found], 1
+    jmp .done
+.next_func:
+    inc dword [cfg_func]
+    cmp dword [cfg_func], 8
+    jb .func_loop
+    inc dword [cfg_dev]
+    cmp dword [cfg_dev], 32
+    jb .dev_loop
+    inc dword [cfg_bus]
+    cmp dword [cfg_bus], 256
+    jb .bus_loop
+.done:
+    popfd
+    popad
+    ret
+
+; Bring up the first SATA port.  Sets [ahci_ok]=1 when slot 0 can issue.
+ahci_try_init:
+    pushad
+    pushfd
+    mov dword [ahci_ok], 0
+    mov dword [ahci_found], 0
+    call ahci_find
+    cmp dword [ahci_found], 1
+    jne .done
+%ifdef POT_DEBUG
+    mov al, 'a'
+    call dbg32
+    mov al, '<'
+    call dbg32
+    mov eax, [cfg_bus]
+    call dbg32_hex32
+    mov al, ':'
+    call dbg32
+    mov eax, [cfg_dev]
+    call dbg32_hex32
+    mov al, ':'
+    call dbg32
+    mov eax, [cfg_func]
+    call dbg32_hex32
+    mov al, ':'
+    call dbg32
+    mov eax, [ahci_abar]
+    call dbg32_hex32
+    mov al, '>'
+    call dbg32
+%endif
+    mov esi, [ahci_abar]
+    ; Just set AHCI enable.  No HBA reset (HR): the kernel driver
+    ; does not do one either, and a reset drops every phy even when
+    ; the firmware already linked the boot port up -- it would then
+    ; stay DET=1 until a COMRESET pulse nobody issues here.
+    mov eax, [esi + 4]
+    or eax, 0x80000000
+    mov [esi + 4], eax
+%ifdef POT_DEBUG
+    mov al, 'R'
+    call dbg32
+%endif
+%ifdef POT_DEBUG
+    mov al, '['
+    call dbg32
+    mov eax, [esi + 0x00]
+    call dbg32_hex32
+    mov al, ':'
+    call dbg32
+    mov eax, [esi + 0x0C]
+    call dbg32_hex32
+    mov al, ']'
+    call dbg32
+%endif
+    mov eax, [esi + 0x0C]               ; PI: ports implemented
+    mov [ahci_pi], eax
+    mov dword [ahci_port], 0
+.port_loop:
+    mov eax, [ahci_port]
+    cmp eax, 32
+    jae .done
+    mov ecx, [ahci_port]
+    mov ebx, 1
+    shl ebx, cl
+    test [ahci_pi], ebx
+    jnz .pi_ok
+%ifdef POT_DEBUG
+    mov al, 'x'
+    call dbg32
+%endif
+    jmp .next_port
+.pi_ok:
+    mov eax, [ahci_port]
+    shl eax, 7
+    add eax, esi
+    add eax, 0x100
+    mov [ahci_portbase], eax
+    mov edx, eax
+    cmp dword [edx + 0x24], 0x00000101  ; PxSIG: SATA disk
+    je .sig_ok
+%ifdef POT_DEBUG
+    mov al, 's'
+    call dbg32
+%endif
+    jmp .next_port
+.sig_ok:
+    mov eax, [edx + 0x28]               ; PxSSTS
+    and eax, 0x0F
+    cmp eax, 3                          ; DET: present
+    je .det_ok
+%ifdef POT_DEBUG
+    mov al, 'd'
+    call dbg32
+%endif
+    jmp .next_port
+.det_ok:
+    cmp dword [edx + 0x20], 0xFF        ; PxTFD floating bus
+    jne .init_port
+%ifdef POT_DEBUG
+    mov al, 'f'
+    call dbg32
+%endif
+.next_port:
+    inc dword [ahci_port]
+    jmp .port_loop
+.init_port:
+%ifdef POT_DEBUG
+    mov al, 'P'
+    call dbg32
+%endif
+    mov edx, [ahci_portbase]
+    ; stop the port: clear ST, wait for CR; clear FRE, wait for FR
+    mov eax, [edx + 0x18]               ; PxCMD
+    test eax, 1
+    jz .stop_fre
+    and eax, 0xFFFFFFFE
+    mov [edx + 0x18], eax
+    mov ecx, 0x100000
+.wait_cr:
+    mov eax, [edx + 0x18]
+    test eax, 0x8000
+    jz .stop_fre
+    dec ecx
+    jnz .wait_cr
+.stop_fre:
+    mov eax, [edx + 0x18]
+    test eax, 0x10
+    jz .zero
+    and eax, 0xFFFFFFEF
+    mov [edx + 0x18], eax
+    mov ecx, 0x100000
+.wait_fr:
+    mov eax, [edx + 0x18]
+    test eax, 0x4000
+    jz .zero
+    dec ecx
+    jnz .wait_fr
+.zero:
+    cld
+    xor eax, eax
+    mov edi, AHCI_CMDLIST
+    mov ecx, 1024
+    rep stosd
+    mov edi, AHCI_FIS
+    mov ecx, 1024
+    rep stosd
+    mov edi, AHCI_CMDTAB
+    mov ecx, 64
+    rep stosd
+    mov edx, [ahci_portbase]
+    mov dword [edx + 0x00], AHCI_CMDLIST
+    mov dword [edx + 0x04], 0
+    mov dword [edx + 0x08], AHCI_FIS
+    mov dword [edx + 0x0C], 0
+    mov dword [edx + 0x30], 0xFFFFFFFF  ; PxSERR clear
+    mov dword [edx + 0x10], 0xFFFFFFFF  ; PxIS clear
+    mov dword [edx + 0x14], 0           ; PxIE: polled
+    mov dword [edx + 0x18], 0x11        ; PxCMD: FRE | ST
+    mov ecx, 0x100000
+.wait_bsy:
+    mov eax, [edx + 0x20]
+    test eax, 0x80
+    jz .ready
+    dec ecx
+    jnz .wait_bsy
+    jmp .done
+.ready:
+%ifdef POT_DEBUG
+    mov al, 'I'
+    call dbg32
+%endif
+    ; Fingerprint the first kernel sector before trusting this disk:
+    ; a SATA data disk in a machine that booted from IDE/USB must not
+    ; supply a garbage kernel.  entry.asm _start begins
+    ;   cli; cld; mov rsp, imm64; xor rbp, rbp
+    ; (fa fc 48 bc <imm64> 48 31 ed) -- the stack immediate at +4 is
+    ; excluded, the zero high half at +8 is checked.
+    mov ebx, KERNEL_LBA
+    mov edi, AHCI_PROBE
+    call ahci_read_sector
+    cmp dword [ahci_error], 0
+    jne .done
+    cmp dword [AHCI_PROBE], 0xBC48FCFA
+    jne .done
+    cmp dword [AHCI_PROBE + 8], 0
+    jne .done
+    mov dword [ahci_ok], 1
+.done:
+    popfd
+    popad
+    ret
+
+; READ DMA EXT (0x25), one sector, slot 0.
+;   EBX = LBA, EDI = destination linear address
+ahci_read_sector:
+    pushad
+    pushfd
+    mov dword [ahci_error], 0
+    mov [ahci_dest], edi
+    mov [ahci_lba_saved], ebx
+    mov edx, [ahci_portbase]
+    mov ecx, 0x100000
+.wait_bsy:
+    mov eax, [edx + 0x20]
+    test eax, 0x80
+    jz .wb_done
+    dec ecx
+    jnz .wait_bsy
+    jmp .err
+.wb_done:
+    cld
+    mov edi, AHCI_CMDTAB
+    xor eax, eax
+    mov ecx, 64
+    rep stosd
+    ; register FIS: type H2D, C=1, command 0x25, LBA + count=1
+    mov byte [AHCI_CMDTAB + 0], 0x27
+    mov byte [AHCI_CMDTAB + 1], 0x80
+    mov byte [AHCI_CMDTAB + 2], 0x25
+    mov eax, [ahci_lba_saved]
+    mov [AHCI_CMDTAB + 4], al
+    shr eax, 8
+    mov [AHCI_CMDTAB + 5], al
+    shr eax, 8
+    mov [AHCI_CMDTAB + 6], al
+    mov byte [AHCI_CMDTAB + 7], 0x40     ; device: LBA mode
+    shr eax, 8
+    mov [AHCI_CMDTAB + 8], al
+    mov byte [AHCI_CMDTAB + 12], 1      ; sector count low
+    ; PRDT entry 0 at table+128: addr=dest, 512 bytes - 1
+    mov eax, [ahci_dest]
+    mov [AHCI_CMDTAB + 128], eax
+    mov dword [AHCI_CMDTAB + 132], 0
+    mov dword [AHCI_CMDTAB + 136], 0
+    mov dword [AHCI_CMDTAB + 140], 0x800001FF
+    ; command header slot 0: CFL=5, PRDTL=1, read, 512 bytes
+    mov esi, AHCI_CMDLIST
+    xor eax, eax
+    mov ecx, 8
+.hdr_zero:
+    mov [esi], eax
+    add esi, 4
+    dec ecx
+    jnz .hdr_zero
+    mov dword [AHCI_CMDLIST + 0], 0x10005
+    mov dword [AHCI_CMDLIST + 4], 512
+    mov dword [AHCI_CMDLIST + 8], AHCI_CMDTAB
+    mov dword [AHCI_CMDLIST + 12], 0
+    mov edx, [ahci_portbase]
+    mov dword [edx + 0x30], 0xFFFFFFFF
+    mov dword [edx + 0x10], 0xFFFFFFFF
+    mfence
+    mov dword [edx + 0x38], 1           ; PxCI slot 0
+    mov ecx, 0x400000
+.poll:
+    mov eax, [edx + 0x38]
+    test eax, 1
+    jz .poll_done
+    mov eax, [edx + 0x10]
+    test eax, 0x40000000                ; PxIS TFES
+    jnz .err
+    mov eax, [edx + 0x20]
+    test eax, 1                         ; PxTFD ERR
+    jnz .err
+    dec ecx
+    jnz .poll
+    jmp .err
+.poll_done:
+    mov eax, [edx + 0x10]
+    test eax, 0x40000000
+    jnz .err
+    mov eax, [edx + 0x20]
+    test eax, 1
+    jnz .err
+    popfd
+    popad
+    ret
+.err:
+    mov dword [ahci_error], 1
+    popfd
+    popad
+    ret
 
 ; ------------------------------------------------------------
 ; ATA PIO: read one 512-byte sector
@@ -729,6 +1222,20 @@ mmap_count  dw 0
 ata_error   dd 0
 load_lba    dd 0
 load_dest   dd 0
+
+cfg_bus     dd 0
+cfg_dev     dd 0
+cfg_func    dd 0
+cfg_reg     dd 0
+ahci_abar   dd 0
+ahci_found  dd 0
+ahci_ok     dd 0
+ahci_error  dd 0
+ahci_pi     dd 0
+ahci_port   dd 0
+ahci_portbase dd 0
+ahci_dest   dd 0
+ahci_lba_saved dd 0
 
 font_ok     db 0
 font_size   dw 0

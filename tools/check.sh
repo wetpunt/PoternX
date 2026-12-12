@@ -153,8 +153,8 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
-# Third boot: kernel still loads from IDE (PotLoader), but the userfs
-# snapshot disk is the AHCI/SATA copy, proving DMA read/write/flush.
+# Third boot: the userfs snapshot disk is the AHCI/SATA copy, proving
+# the kernel AHCI driver's DMA read/write/flush round-trip.
 AHCI_IMG=build/ahci.img
 LOG3=build/serial3.log
 cp "$IMG" "$AHCI_IMG"
@@ -246,6 +246,35 @@ else
   echo "  info  OVMF not found, skipping UEFI boot"
 fi
 
+# Sixth boot: SATA-only. The image is attached solely via AHCI (no IDE
+# disk at all), so reaching the kernel proves PotLoader stage2 loaded
+# it with READ DMA EXT; the round-trip then proves the kernel driver.
+SATAONLY_IMG=build/sataonly.img
+LOG6=build/serial6.log
+cp "$IMG" "$SATAONLY_IMG"
+rm -f "$LOG6"
+qemu-system-x86_64 -machine q35 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -display none \
+  -device ich9-ahci,id=ahci0 \
+  -drive file="$SATAONLY_IMG",format=raw,if=none,id=satadisk \
+  -device ide-hd,bus=ahci0.0,drive=satadisk \
+  -boot order=c \
+  -serial file:"$LOG6" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu6.out 2>&1 &
+QPID=$!
+sleep 8
+send_cmd "cat /sysinfo.txt"
+send_cmd "write /sata.txt via-sata-boot"
+send_cmd "savefs"
+send_cmd "rm /sata.txt"
+send_cmd "loadfs"
+send_cmd "cat /sata.txt"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -266,6 +295,10 @@ if [ ! -s "$LOG4" ]; then
 fi
 if [ "$HAVE_UEFI" -eq 1 ] && [ ! -s "$LOG5" ]; then
   echo "FAIL: no serial output on UEFI boot"
+  exit 1
+fi
+if [ ! -s "$LOG6" ]; then
+  echo "FAIL: no serial output on SATA-only boot"
   exit 1
 fi
 
@@ -400,6 +433,9 @@ expect "ahci: SATA disk ready"       "AHCI disk identified" "$LOG3"
 expect "via-ahci"                    "AHCI write/save/loadfs round-trip" "$LOG3"
 expect "nvme: namespace ready"       "NVMe namespace identified" "$LOG4"
 expect "via-nvme"                    "NVMe write/save/loadfs round-trip" "$LOG4"
+expect "PoternX Kernel v"            "SATA-only boot reaches kernel" "$LOG6"
+expect "ahci: SATA disk ready"       "SATA-only boot disk via AHCI" "$LOG6"
+expect "via-sata-boot"               "SATA-only write/save/loadfs round-trip" "$LOG6"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"
