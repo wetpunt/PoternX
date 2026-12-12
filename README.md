@@ -60,6 +60,15 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   `writev`, `pread64`, `pwrite64` and `pipe2`; sockets live in a shared pool
   and are inherited across `fork` and shared by `dup`/`dup2`; `O_APPEND`
   seeks to EOF on every write.
+- **ABI batch 5 (main, after 1.3).** TCP servers: `bind`, `listen`, `accept`
+  and `accept4` complete a real handshake with a host peer (the offline
+  regression connects from the host over TAP and gets a reply) and answer
+  ARP requests while waiting. `SOCK_NONBLOCK`/`O_NONBLOCK` are honored on
+  sockets (`recv` and `accept` return `-EAGAIN` instead of blocking,
+  `MSG_DONTWAIT` works per call; a non-blocking `connect` still completes
+  its handshake inline). `setsockopt`/`getsockopt` cover `SO_REUSEADDR`,
+  `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_RCVBUF`/`SO_SNDBUF`, `SO_TYPE`,
+  `SO_ERROR` and `TCP_NODELAY`.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -72,7 +81,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   `savefs`, `loadfs` (undo) and dirty autosave are exercised across reboots.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 93 checks, 0 failures, and
+- **Verified offline.** `make test` reports 100 checks, 0 failures, and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -364,9 +373,10 @@ Implemented Linux syscall numbers: `read`, `write`, `open`, `close`,
 `rename`, `mkdir`, `rmdir`, `chdir`, `getcwd`, `access`, `fsync`,
 `getrandom`, `shutdown`, `getsockname`, `getpeername`, `ioctl`
 (`TIOCGWINSZ` on stdio, `ENOTTY` otherwise), `arch_prctl`, `set_tid_address`,
-`set_robust_list`, `rseq`, `readv`, `writev`, `pread64`, `pwrite64`, `pipe2`
-and `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`,
-`F_SETFL`).
+`set_robust_list`, `rseq`, `readv`, `writev`, `pread64`, `pwrite64`, `pipe2`,
+`fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`,
+`F_SETFL`), `bind`, `listen`, `accept`, `accept4`, `setsockopt` and
+`getsockopt`.
 The generated files in `tools/userland/fs` seed a small writable RAM fs.
 `runelf writefile` creates `/notes.txt`, `runelf cat` reads it back and
 `runelf ls` lists the root through `getdents64`. Files are capped at 1 KiB
@@ -416,7 +426,12 @@ stay non-blocking to be restart-safe.
 The poll-only TCP client validates IP and TCP checksums, checks sequence
 numbers against the expected ACK before consuming payload, ACKs only the bytes
 that fit the caller's buffer, re-ACKs duplicate or out-of-order segments,
-handles RST/FIN, and retransmits the SYN a few times before giving up. DNS
+handles RST/FIN, and retransmits the SYN a few times before giving up. The
+same stack also serves: a listening socket completes the handshake with a
+peer (answering ARP requests while it waits, resending SYN-ACK on a
+retransmitted SYN, and abandoning attempts the peer has already reset), and
+non-blocking sockets return `-EAGAIN` from `recv`/`accept` instead of
+blocking. DNS
 queries use a randomised transaction ID and accept a reply only when the ID,
 question name, question type/class and A-record shape all match; malformed
 names, out-of-range or looping compression pointers, truncated messages and

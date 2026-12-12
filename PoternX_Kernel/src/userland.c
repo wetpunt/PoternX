@@ -67,8 +67,14 @@
 #define SYS_CLOCK_GETTIME 228
 #define SYS_SOCKET        41
 #define SYS_CONNECT       42
+#define SYS_ACCEPT        43
 #define SYS_SENDTO        133
 #define SYS_RECVFROM      144
+#define SYS_BIND          49
+#define SYS_LISTEN        50
+#define SYS_SETSOCKOPT    54
+#define SYS_GETSOCKOPT    55
+#define SYS_ACCEPT4       288
 #define SYS_GETUID        102
 #define SYS_GETGID        104
 #define SYS_GETEUID       107
@@ -92,6 +98,18 @@
 #define SOCK_NONBLOCK     0x800u
 #define SOCK_CLOEXEC      0x80000u
 #define USER_TCP_PORT_BASE 41000u
+#define SOL_SOCKET        1
+#define IPPROTO_TCP_L     6
+#define SO_REUSEADDR_L    2
+#define SO_TYPE_L         3
+#define SO_ERROR_L        4
+#define SO_SNDBUF_L       7
+#define SO_RCVBUF_L       8
+#define SO_RCVTIMEO_L     20
+#define SO_SNDTIMEO_L     21
+#define TCP_NODELAY_L     1
+#define MSG_DONTWAIT_L    0x40
+#define MSG_NOSIGNAL_L    0x4000
 #define USER_SOCKET_BASE  16
 #define USER_SOCKET_COUNT 4
 #define TIOCGWINSZ        0x5413u
@@ -261,6 +279,15 @@ typedef struct {
     u16  peer_port;
     u8   peer[4];
     int  connected;
+    int  bound;
+    int  listening;
+    int  backlog;
+    int  nonblock;
+    int  reuseaddr;
+    int  nodelay;
+    int  so_error;
+    u32  rcv_timeout_ms;            /* 0 = default 2000 ms */
+    u32  snd_timeout_ms;
     net_tcp_session_t tcp;
 } user_socket_t;
 
@@ -1370,12 +1397,117 @@ static i64 sys_socket(u64 domain, u64 type, u64 protocol)
     s->local_port = stype == SOCK_STREAM
         ? (u16)(USER_TCP_PORT_BASE + pi)
         : (u16)(49152u + pi * 11u);
+    s->nonblock = (type & SOCK_NONBLOCK) != 0;
 
     user_sockfd_t *slot = &g_current->sockets[slot_i];
     memset(slot, 0, sizeof(*slot));
     slot->used = 1;
     slot->sock = pi;
     slot->cloexec = cloexec;
+    return (i64)(USER_SOCKET_BASE + slot_i);
+}
+
+static i64 sys_bind(u64 fd, u64 addr, u64 addrlen)
+{
+    static const u8 local_ip[4] = { 10, 0, 2, 15 };
+    static const u8 any_ip[4] = { 0, 0, 0, 0 };
+    user_socket_t *s = user_socket_get(fd);
+    u8 ip[4];
+    u16 port;
+
+    if (!s) return -9;                      /* -EBADF */
+    if (s->bound || s->connected) return -22; /* -EINVAL */
+    if (user_parse_sockaddr(addr, addrlen, ip, &port) != 0) return -14;
+    if (memcmp(ip, local_ip, 4) != 0 && memcmp(ip, any_ip, 4) != 0) {
+        return -99;                         /* -EADDRNOTAVAIL */
+    }
+    if (port != 0) {
+        for (int i = 0; i < USER_SOCKET_POOL; i++) {
+            user_socket_t *o = &g_sock_pool[i];
+            if (o->used && o != s && o->type == s->type &&
+                o->local_port == port && !s->reuseaddr) {
+                return -98;                 /* -EADDRINUSE */
+            }
+        }
+        s->local_port = port;
+    }
+    s->bound = 1;
+    return 0;
+}
+
+static i64 sys_listen(u64 fd, u64 backlog)
+{
+    user_socket_t *s = user_socket_get(fd);
+
+    if (!s) return -9;                      /* -EBADF */
+    if (s->type != SOCK_STREAM) return -95; /* -EOPNOTSUPP */
+    if (s->connected) return -22;           /* -EINVAL */
+    s->listening = 1;
+    s->bound = 1;
+    s->backlog = (int)backlog;
+    return 0;
+}
+
+static i64 sys_accept_impl(u64 fd, u64 addr, u64 addrlen_ptr, u64 flags)
+{
+    static const u8 local_ip[4] = { 10, 0, 2, 15 };
+    (void)local_ip;
+    user_socket_t *ls = user_socket_get(fd);
+    u8 pip[4];
+    u16 pport = 0;
+
+    if (!ls) return -9;                     /* -EBADF */
+    if (flags & ~(u64)(SOCK_CLOEXEC | SOCK_NONBLOCK)) return -22;
+    if (!ls->listening || ls->type != SOCK_STREAM) return -22;
+    if (addrlen_ptr && !user_range_ok(addrlen_ptr, 4)) return -14;
+    if (addr && !user_range_ok(addr, 16)) return -14;
+
+    int nb = ls->nonblock || (flags & SOCK_NONBLOCK);
+    if (nb && !net_tcp_listen_pending(ls->local_port)) return -11;
+
+    int slot_i = user_socket_slot_alloc(USER_SOCKET_BASE);
+    if (slot_i < 0) return -24;             /* -EMFILE */
+    int pi = -1;
+    for (int i = 0; i < USER_SOCKET_POOL; i++) {
+        if (!g_sock_pool[i].used) { pi = i; break; }
+    }
+    if (pi < 0) return -23;                 /* -ENFILE */
+
+    user_socket_t *s = &g_sock_pool[pi];
+    memset(s, 0, sizeof(*s));
+    s->used = 1;                            /* reserve before blocking */
+    u32 timeout = nb ? 2000u : (ls->rcv_timeout_ms ? ls->rcv_timeout_ms
+                                                   : 30000u);
+    if (net_tcp_accept(&s->tcp, ls->local_port, timeout, pip, &pport) != 0) {
+        memset(s, 0, sizeof(*s));
+        return nb ? -11 : -110;             /* -EAGAIN / -ETIMEDOUT */
+    }
+    s->refs = 1;
+    s->domain = AF_INET;
+    s->type = SOCK_STREAM;
+    s->local_port = ls->local_port;
+    s->bound = 1;
+    s->connected = 1;
+    s->rcv_timeout_ms = ls->rcv_timeout_ms;
+    s->snd_timeout_ms = ls->snd_timeout_ms;
+    s->nonblock = (flags & SOCK_NONBLOCK) != 0;
+    memcpy(s->peer, pip, 4);
+    s->peer_port = pport;
+
+    user_sockfd_t *slot = &g_current->sockets[slot_i];
+    memset(slot, 0, sizeof(*slot));
+    slot->used = 1;
+    slot->sock = pi;
+    slot->cloexec = (flags & SOCK_CLOEXEC) != 0;
+
+    if (addr) {
+        u8 *p = (u8 *)(uintptr_t)addr;
+        memset(p, 0, 16);
+        p[0] = AF_INET; p[1] = 0;
+        p[2] = (u8)(pport >> 8); p[3] = (u8)pport;
+        memcpy(p + 4, pip, 4);
+    }
+    if (addrlen_ptr) *(u32 *)(uintptr_t)addrlen_ptr = 16;
     return (i64)(USER_SOCKET_BASE + slot_i);
 }
 
@@ -1386,12 +1518,18 @@ static i64 sys_connect(u64 fd, u64 addr, u64 addrlen)
     u16 port;
 
     if (!s) return -9;
+    if (s->listening) return -22;           /* -EINVAL */
+    if (s->type == SOCK_STREAM && s->connected) return -106; /* -EISCONN */
     if (user_parse_sockaddr(addr, addrlen, ip, &port) != 0) return -14;
     if (s->type == SOCK_STREAM &&
-        net_tcp_connect(&s->tcp, ip, port, s->local_port) != 0) return -1;
+        net_tcp_connect(&s->tcp, ip, port, s->local_port) != 0) {
+        s->so_error = 111;                  /* -ECONNREFUSED */
+        return -111;
+    }
     memcpy(s->peer, ip, 4);
     s->peer_port = port;
     s->connected = 1;
+    s->bound = 1;
     return 0;
 }
 
@@ -1403,11 +1541,13 @@ static i64 sys_sendto(u64 fd, u64 buf, u64 len, u64 flags,
     u16 port;
     int rc;
 
-    if (!s || flags != 0) return -9;
+    if (!s) return -9;
+    if (flags & ~(u64)(MSG_DONTWAIT_L | MSG_NOSIGNAL_L)) return -22;
     if (!len) return 0;
     if (!user_range_ok(buf, len)) return -14;
     if (s->type == SOCK_STREAM) {
-        if (!s->connected) return -22;
+        if (s->listening) return -22;       /* -EINVAL */
+        if (!s->connected) return -107;     /* -ENOTCONN */
         return net_tcp_send(&s->tcp,
                             (const void *)(uintptr_t)buf, (u32)len);
     }
@@ -1434,14 +1574,22 @@ static i64 sys_recvfrom(u64 fd, u64 buf, u64 len, u64 flags,
     u16 port;
     int rc;
 
-    if (!s || flags != 0 || !len) return -9;
+    if (!s || !len) return -9;
+    if (flags & ~(u64)MSG_DONTWAIT_L) return -22; /* -EINVAL */
     if (!user_range_ok(buf, len)) return -14;
     if (addrlen_ptr && !user_range_ok(addrlen_ptr, 4)) return -14;
     if (addr && !user_range_ok(addr, 8)) return -14;
 
+    int nb = s->nonblock || (flags & MSG_DONTWAIT_L);
+    u32 rtimeout = nb ? 100u : (s->rcv_timeout_ms ? s->rcv_timeout_ms
+                                                  : 2000u);
+
     if (s->type == SOCK_STREAM) {
+        if (s->listening) return -22;       /* -EINVAL */
+        if (!s->connected) return -107;     /* -ENOTCONN */
+        if (nb && !net_tcp_ready(&s->tcp)) return -11; /* -EAGAIN */
         i64 n = net_tcp_recv(&s->tcp,
-                             (void *)(uintptr_t)buf, (u32)len, 2000);
+                             (void *)(uintptr_t)buf, (u32)len, rtimeout);
         if (n < 0) return -11;
         if (addr) {
             u8 *p = (u8 *)(uintptr_t)addr;
@@ -1453,11 +1601,16 @@ static i64 sys_recvfrom(u64 fd, u64 buf, u64 len, u64 flags,
         return n;
     }
 
+    if (nb && !net_udp_ready(s->local_port,
+                             s->connected ? s->peer : 0,
+                             s->connected ? s->peer_port : 0)) {
+        return -11;                     /* -EAGAIN */
+    }
     rc = net_udp_recv(s->local_port,
                       s->connected ? s->peer : 0,
                       s->connected ? s->peer_port : 0,
                       (void *)(uintptr_t)buf, (u32)len,
-                      src, &port, 2000);
+                      src, &port, rtimeout);
     if (rc < 0) return -11;             /* -EAGAIN */
     if (addr) {
         u8 *p = (u8 *)(uintptr_t)addr;
@@ -1502,6 +1655,102 @@ static i64 sys_shutdown(u64 fd, u64 how)
     if (s->type != SOCK_STREAM) return 0; /* UDP half-close is a no-op */
     if (!s->connected) return -107;     /* -ENOTCONN */
     return net_tcp_shutdown(&s->tcp, (int)how) == 0 ? 0 : -1;
+}
+
+static i64 sys_setsockopt(u64 fd, u64 level, u64 optname, u64 optval,
+                          u64 optlen)
+{
+    user_socket_t *s = user_socket_get(fd);
+    if (!s) return -9;
+    if (!optval || !user_range_ok(optval, optlen ? optlen : 4)) return -14;
+
+    if (level == SOL_SOCKET) {
+        if (optname == SO_REUSEADDR_L) {
+            if (optlen < 4) return -22;
+            s->reuseaddr = *(int *)(uintptr_t)optval != 0;
+            return 0;
+        }
+        if (optname == SO_RCVTIMEO_L || optname == SO_SNDTIMEO_L) {
+            if (optlen < 16) return -22;
+            i64 sec = *(i64 *)(uintptr_t)optval;
+            i64 usec = *(i64 *)(uintptr_t)(optval + 8);
+            u32 ms = sec > 0 ? (u32)(sec * 1000 + usec / 1000)
+                             : (usec > 0 ? (u32)((usec + 999) / 1000) : 0);
+            if (optname == SO_RCVTIMEO_L) s->rcv_timeout_ms = ms;
+            else s->snd_timeout_ms = ms;
+            return 0;
+        }
+        if (optname == SO_RCVBUF_L || optname == SO_SNDBUF_L) return 0;
+        return -92;                         /* -ENOPROTOOPT */
+    }
+    if (level == IPPROTO_TCP_L) {
+        if (optname == TCP_NODELAY_L && s->type == SOCK_STREAM) {
+            if (optlen < 4) return -22;
+            s->nodelay = *(int *)(uintptr_t)optval != 0;
+            return 0;
+        }
+        return -92;
+    }
+    return -92;                             /* -ENOPROTOOPT */
+}
+
+static i64 sys_getsockopt(u64 fd, u64 level, u64 optname, u64 optval,
+                          u64 optlen_ptr)
+{
+    user_socket_t *s = user_socket_get(fd);
+    if (!s) return -9;
+    if (!optval || !optlen_ptr || !user_range_ok(optval, 16) ||
+        !user_range_ok(optlen_ptr, 4)) return -14;
+    u32 cap = *(u32 *)(uintptr_t)optlen_ptr;
+    u32 *out_len = (u32 *)(uintptr_t)optlen_ptr;
+
+    if (level == SOL_SOCKET) {
+        if (optname == SO_TYPE_L) {
+            if (cap < 4) return -22;
+            *(int *)(uintptr_t)optval = s->type;
+            *out_len = 4;
+            return 0;
+        }
+        if (optname == SO_ERROR_L) {
+            if (cap < 4) return -22;
+            *(int *)(uintptr_t)optval = s->so_error;
+            s->so_error = 0;
+            *out_len = 4;
+            return 0;
+        }
+        if (optname == SO_REUSEADDR_L) {
+            if (cap < 4) return -22;
+            *(int *)(uintptr_t)optval = s->reuseaddr;
+            *out_len = 4;
+            return 0;
+        }
+        if (optname == SO_RCVBUF_L || optname == SO_SNDBUF_L) {
+            if (cap < 4) return -22;
+            *(int *)(uintptr_t)optval = 8192;
+            *out_len = 4;
+            return 0;
+        }
+        if (optname == SO_RCVTIMEO_L || optname == SO_SNDTIMEO_L) {
+            if (cap < 16) return -22;
+            u32 ms = optname == SO_RCVTIMEO_L
+                ? (s->rcv_timeout_ms ? s->rcv_timeout_ms : 2000u)
+                : s->snd_timeout_ms;
+            *(i64 *)(uintptr_t)optval = (i64)(ms / 1000u);
+            *(i64 *)(uintptr_t)(optval + 8) = (i64)(ms % 1000u) * 1000;
+            *out_len = 16;
+            return 0;
+        }
+        return -92;                         /* -ENOPROTOOPT */
+    }
+    if (level == IPPROTO_TCP_L) {
+        if (optname == TCP_NODELAY_L && s->type == SOCK_STREAM && cap >= 4) {
+            *(int *)(uintptr_t)optval = s->nodelay;
+            *out_len = 4;
+            return 0;
+        }
+        return -92;
+    }
+    return -92;
 }
 
 static i64 user_console_write(u64 buf, u64 count)
@@ -2042,8 +2291,9 @@ static i64 sys_fcntl(u64 fd, u64 cmd, u64 arg)
         return 0;
     case F_GETFL: {
         if (is_sock) {
-            if (!user_socket_slot(fd)) return -9;
-            return O_RDWR;
+            user_socket_t *s = user_socket_get(fd);
+            if (!s) return -9;
+            return O_RDWR | (s->nonblock ? O_NONBLOCK : 0);
         }
         if (!is_file) return -9;
         if (fd < 3 && !g_user_files[fd].used) {
@@ -2058,8 +2308,10 @@ static i64 sys_fcntl(u64 fd, u64 cmd, u64 arg)
     }
     case F_SETFL: {
         if (is_sock) {
-            if (!user_socket_slot(fd)) return -9;
-            return 0;                               /* accepted, not honored */
+            user_socket_t *s = user_socket_get(fd);
+            if (!s) return -9;
+            s->nonblock = (arg & O_NONBLOCK) != 0;
+            return 0;
         }
         if (!is_file) return -9;
         if (fd < 3 && !g_user_files[fd].used) return 0;
@@ -2406,6 +2658,10 @@ static u32 user_poll_events(int fd, u32 events)
     user_socket_t *s = user_socket_get((u64)fd);
     if (s) {
         if (s->type == SOCK_STREAM) {
+            if (s->listening) {
+                if (net_tcp_listen_pending(s->local_port)) ready |= POLLIN;
+                return ready & (events | POLLERR | POLLHUP | POLLNVAL);
+            }
             if (net_tcp_ready(&s->tcp)) {
                 ready |= POLLIN;
                 if (!s->tcp.active || s->tcp.fin_pending) ready |= POLLHUP;
@@ -2919,6 +3175,18 @@ i64 syscall_dispatch(syscall_frame_t *f)
         return sys_socket(f->rdi, f->rsi, f->rdx);
     case SYS_CONNECT:
         return sys_connect(f->rdi, f->rsi, f->rdx);
+    case SYS_BIND:
+        return sys_bind(f->rdi, f->rsi, f->rdx);
+    case SYS_LISTEN:
+        return sys_listen(f->rdi, f->rsi);
+    case SYS_ACCEPT:
+        return sys_accept_impl(f->rdi, f->rsi, f->rdx, 0);
+    case SYS_ACCEPT4:
+        return sys_accept_impl(f->rdi, f->rsi, f->rdx, f->r10);
+    case SYS_SETSOCKOPT:
+        return sys_setsockopt(f->rdi, f->rsi, f->rdx, f->r10, f->r8);
+    case SYS_GETSOCKOPT:
+        return sys_getsockopt(f->rdi, f->rsi, f->rdx, f->r10, f->r8);
     case SYS_SENDTO:
         return sys_sendto(f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9);
     case SYS_RECVFROM:

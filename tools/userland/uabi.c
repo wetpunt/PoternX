@@ -193,6 +193,92 @@ void _start(void)
     uclose(fd);
     uunlink("/abi4.txt");
 
+    /* --- ABI batch 5: bind/listen/accept, sockopt, honest nonblock --- */
+    {
+        user_sockaddr_in_t ba;
+        for (u64 i = 0; i < sizeof(ba); i++) ((u8 *)&ba)[i] = 0;
+        ba.sin_family = AF_INET;
+        ((u8 *)&ba.sin_port)[0] = 18080 >> 8;
+        ((u8 *)&ba.sin_port)[1] = 18080 & 0xff;
+        ba.sin_addr[0] = 10; ba.sin_addr[2] = 2; ba.sin_addr[3] = 15;
+
+        int lfd = usocket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 16) fail("batch5 socket");
+        if (ubind(lfd, &ba) != 0) fail("bind");
+        user_sockaddr_in_t ga;
+        u32 glen = sizeof(ga);
+        if (ugetsockname(lfd, &ga, &glen) != 0 ||
+            (u16)(((u16)((u8 *)&ga.sin_port)[0] << 8) |
+                  ((u8 *)&ga.sin_port)[1]) != 18080) fail("bind name");
+        if (ubind(lfd, &ba) != -22) fail("bind twice");
+        int lfd2 = usocket(AF_INET, SOCK_STREAM, 0);
+        if (lfd2 < 16 || ubind(lfd2, &ba) != -98) fail("bind inuse");
+        if (uaccept(lfd2, 0, 0) != -22) fail("accept not listening");
+        uclose(lfd2);
+
+        int ufd = usocket(AF_INET, SOCK_DGRAM, 0);
+        if (ufd < 16 || ulisten(ufd, 5) != -95) fail("listen udp");
+        ((u8 *)&ba.sin_port)[0] = 19280 >> 8;
+        ((u8 *)&ba.sin_port)[1] = 19280 & 0xff;
+        if (ubind(ufd, &ba) != 0) fail("bind udp");
+        if (ufcntl(ufd, F_SETFL, O_NONBLOCK) != 0) fail("udp setfl");
+        char ub[8];
+        if (urecv(ufd, ub, sizeof(ub)) != -11) fail("udp nonblock recv");
+        if (ufcntl(ufd, F_SETFL, 0) != 0) fail("udp setfl clear");
+        if (urecv_flags(ufd, ub, sizeof(ub), MSG_DONTWAIT_U) != -11) {
+            fail("udp MSG_DONTWAIT");
+        }
+        uclose(ufd);
+        uputs("bind: udp + nonblock recv ok\n");
+
+        if (ulisten(lfd, 5) != 0) fail("listen");
+        user_pollfd_t lp;
+        lp.fd = lfd; lp.events = POLLIN; lp.revents = 0;
+        if (upoll(&lp, 1, 0) != 0) fail("poll listen idle");
+        if (ufcntl(lfd, F_SETFL, O_NONBLOCK) != 0 ||
+            !(ufcntl(lfd, F_GETFL, 0) & O_NONBLOCK)) fail("listen setfl");
+        if (uaccept(lfd, 0, 0) != -11) fail("accept nonblock");
+        if (ufcntl(lfd, F_SETFL, 0) != 0) fail("listen setfl clear");
+        uputs("listen: nonblock accept EAGAIN ok\n");
+
+        int one = 1, v = 0;
+        u32 vlen = sizeof(v);
+        if (usetsockopt(lfd, SOL_SOCKET, SO_REUSEADDR_U, &one, 4) != 0 ||
+            ugetsockopt(lfd, SOL_SOCKET, SO_REUSEADDR_U, &v, &vlen) != 0 ||
+            v != 1) fail("sockopt reuseaddr");
+        user_timeval_t tvv;
+        tvv.tv_sec = 0; tvv.tv_usec = 250000;
+        vlen = sizeof(tvv);
+        if (usetsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO_U, &tvv, 16) != 0 ||
+            ugetsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO_U, &tvv, &vlen) != 0 ||
+            vlen != 16 || tvv.tv_sec != 0 || tvv.tv_usec != 250000) {
+            fail("sockopt rcvtimeo");
+        }
+        vlen = sizeof(v);
+        if (ugetsockopt(lfd, SOL_SOCKET, SO_TYPE_U, &v, &vlen) != 0 ||
+            v != SOCK_STREAM) fail("sockopt type");
+        vlen = sizeof(v);
+        if (ugetsockopt(lfd, SOL_SOCKET, SO_ERROR_U, &v, &vlen) != 0 ||
+            v != 0) fail("sockopt error");
+        if (usetsockopt(lfd, IPPROTO_TCP_U, TCP_NODELAY_U, &one, 4) != 0) {
+            fail("sockopt nodelay");
+        }
+        if (ugetsockopt(lfd, 999, SO_TYPE_U, &v, &vlen) != -92) {
+            fail("sockopt bad level");
+        }
+        uputs("sockopt: ok\n");
+
+        int nfd = usocket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (nfd < 16 || !(ufcntl(nfd, F_GETFL, 0) & O_NONBLOCK)) {
+            fail("socket nonblock flag");
+        }
+        char nb2[4];
+        if (urecv(nfd, nb2, sizeof(nb2)) != -107) fail("recv notconn");
+        uclose(nfd);
+        uclose(lfd);
+        uputs("nonblock: SOCK_NONBLOCK ok\n");
+    }
+
     uputs("abi4 ok\n");
     uexit(0);
     for (;;) __asm__ volatile("hlt");

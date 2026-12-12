@@ -144,6 +144,40 @@ static int tcp_emit(const u8 dstmac[6], const u8 dst[4], u16 sport, u16 dport,
     return vnet_send(frame, 14 + total) >= 0 ? 0 : -1;
 }
 
+/* Answer ARP requests for our address while we are draining the RX queue
+ * (accept/recv waits): the peer cannot open a connection to us until it
+ * has resolved our MAC. */
+static void tcp_service_arp(const u8 *f, int len)
+{
+    if (len < 14 + 28) return;
+    if (get16(f + 12) != 0x0806u) return;            /* ARP */
+    const u8 *a = f + 14;
+    if (get16(a) != 1 || get16(a + 2) != 0x0800u) return;
+    if (a[4] != 6 || a[5] != 4) return;
+    if (get16(a + 6) != 1) return;                   /* request only */
+    const u8 *tpa = a + 24;
+    if (tpa[0] != LOCAL_IP_0 || tpa[1] != LOCAL_IP_1 ||
+        tpa[2] != LOCAL_IP_2 || tpa[3] != LOCAL_IP_3) return;
+
+    u8 frame[14 + 28];
+    const u8 *mine = vnet_mac();
+    memset(frame, 0, sizeof(frame));
+    memcpy(frame, a + 8, 6);                         /* to requester */
+    memcpy(frame + 6, mine, 6);
+    put16(frame + 12, 0x0806u);
+    u8 *r = frame + 14;
+    put16(r, 1);
+    put16(r + 2, 0x0800u);
+    r[4] = 6; r[5] = 4;
+    put16(r + 6, 2);                                 /* reply */
+    memcpy(r + 8, mine, 6);
+    r[14] = LOCAL_IP_0; r[15] = LOCAL_IP_1;
+    r[16] = LOCAL_IP_2; r[17] = LOCAL_IP_3;
+    memcpy(r + 18, a + 8, 6);
+    memcpy(r + 24, a + 14, 4);
+    vnet_send(frame, (int)sizeof(frame));
+}
+
 static int tcp_wait(const u8 server[4], u16 sport, u16 dport,
                     u8 *payload, u32 cap, u32 *pktseq, u8 *pflags,
                     u32 *payload_len, u32 *pack_ack, u32 timeout_ms)
@@ -155,6 +189,7 @@ static int tcp_wait(const u8 server[4], u16 sport, u16 dport,
         vnet_poll();
         int len;
         while ((len = vnet_recv(buf, sizeof(buf))) >= 0) {
+            if (len >= 14 + 28) tcp_service_arp(buf, len);
             if (len < 14 + 20 + 20) continue;
             if (get16(buf + 12) != ETH_TYPE_IP) continue;
 
@@ -377,6 +412,130 @@ int net_tcp_ready(const net_tcp_session_t *s)
         (void)plen;
     }
     return 0;
+}
+
+/* Parse one frame destined to local_port; fill peer fields when matched. */
+static int tcp_scan(const u8 *buf, int len, u16 local_port,
+                    u8 peer_ip[4], u16 *peer_port, u8 peer_mac[6],
+                    u32 *seq, u32 *ack, u8 *flags)
+{
+    if (len < 14 + 20 + 20) return 0;
+    if (get16(buf + 12) != ETH_TYPE_IP) return 0;
+    const u8 *ip = buf + 14;
+    u32 ihl = (u32)(ip[0] & 0x0Fu) * 4u;
+    if ((ip[0] & 0xF0u) != 0x40u || ihl < 20) return 0;
+    if (ihl > (u32)len - 14u) return 0;
+    u32 ip_len = get16(ip + 2);
+    if (ip_len < ihl + 20u || ip_len > (u32)len - 14u) return 0;
+    if (ip[9] != IP_PROTO_TCP) return 0;
+    if (!checksum_ok(checksum(ip, ihl))) return 0;
+    if (ip[16] != LOCAL_IP_0 || ip[17] != LOCAL_IP_1 ||
+        ip[18] != LOCAL_IP_2 || ip[19] != LOCAL_IP_3) return 0;
+    const u8 *tcp = ip + ihl;
+    if (get16(tcp + 2) != local_port) return 0;
+    u32 seg_len = ip_len - ihl;
+    if ((u32)(tcp[12] >> 4) * 4u > seg_len) return 0;
+    if (!checksum_ok(transport_checksum(ip + 12, ip + 16,
+                                        IP_PROTO_TCP, tcp, seg_len))) return 0;
+    if (peer_ip) memcpy(peer_ip, ip + 12, 4);
+    if (peer_port) *peer_port = get16(tcp + 0);
+    if (peer_mac) memcpy(peer_mac, buf + 6, 6);
+    if (seq) *seq = get32(tcp + 4);
+    if (ack) *ack = get32(tcp + 8);
+    if (flags) *flags = tcp[13];
+    return 1;
+}
+
+int net_tcp_listen_pending(u16 local_port)
+{
+    u8 buf[TCP_MAX_FRAME];
+    vnet_poll();
+    for (u32 i = 0; i < 16; i++) {
+        int len = vnet_peek(i, buf, sizeof(buf));
+        if (len < 0) break;
+        u8 fl = 0;
+        if (tcp_scan(buf, len, local_port, 0, 0, 0, 0, 0, &fl) &&
+            (fl & TCP_SYN) && !(fl & TCP_ACK) && !(fl & TCP_RST)) return 1;
+    }
+    return 0;
+}
+
+#define TCP_SERVER_SEQ0 0x00003000u
+
+int net_tcp_accept(net_tcp_session_t *s, u16 local_port, u32 timeout_ms,
+                   u8 peer_ip[4], u16 *peer_port)
+{
+    u8 buf[TCP_MAX_FRAME];
+    u8 pip[4], pmac[6];
+    u16 pport = 0;
+    u32 pseq = 0, pack = 0;
+    u8 flags = 0;
+    u32 server_seq = TCP_SERVER_SEQ0 + (u32)local_port;
+    u32 iters = timeout_ms / 10u + 1u;
+
+    if (!s || !local_port) return -1;
+    for (u32 i = 0; i < iters; i++) {
+        vnet_poll();
+        int len, got_syn = 0;
+        while ((len = vnet_recv(buf, sizeof(buf))) >= 0) {
+            if (len >= 14 + 28) tcp_service_arp(buf, len);
+            if (!tcp_scan(buf, len, local_port, pip, &pport, pmac,
+                          &pseq, &pack, &flags)) continue;
+            if ((flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN) {
+                got_syn = 1;
+                break;
+            }
+        }
+        if (!got_syn) { pit_sleep_ms(10); continue; }
+
+        if (tcp_emit(pmac, pip, local_port, pport, server_seq, pseq + 1u,
+                     TCP_SYN | TCP_ACK, 0, 0) != 0) return -1;
+
+        /* Wait for the final ACK (200 slices of 10 ms). */
+        int ack_ok = 0;
+        for (u32 j = 0; j < 200 && !ack_ok; j++) {
+            vnet_poll();
+            int ok = 0;
+            while ((len = vnet_recv(buf, sizeof(buf))) >= 0) {
+                if (len >= 14 + 28) tcp_service_arp(buf, len);
+                u32 aseq = 0, aack = 0; u8 afl = 0;
+                u8 aip[4]; u16 aport = 0;
+                if (!tcp_scan(buf, len, local_port, aip, &aport, 0,
+                              &aseq, &aack, &afl)) continue;
+                if (aport != pport ||
+                    memcmp(aip, pip, 4) != 0) continue;
+                if ((afl & TCP_SYN) && !(afl & TCP_ACK)) {
+                    /* Retransmitted SYN: resend SYN-ACK. */
+                    tcp_emit(pmac, pip, local_port, pport, server_seq,
+                             aseq + 1u, TCP_SYN | TCP_ACK, 0, 0);
+                    pseq = aseq;
+                    continue;
+                }
+                if ((afl & TCP_ACK) && aack == server_seq + 1u &&
+                    aseq >= pseq + 1u) ok = 1;
+                if (afl & TCP_RST) ok = 2;   /* stale attempt: abandon it */
+                if (ok) break;
+            }
+            if (ok) {
+                ack_ok = 1;
+                memset(s, 0, sizeof(*s));
+                memcpy(s->server, pip, 4);
+                memcpy(s->gateway_mac, pmac, 6);
+                s->local_port = local_port;
+                s->peer_port = pport;
+                s->seq = server_seq + 1u;
+                s->ack = pseq + 1u;
+                s->active = 1;
+                if (peer_ip) memcpy(peer_ip, pip, 4);
+                if (peer_port) *peer_port = pport;
+                return 0;
+            }
+            if (ok == 2) break;            /* RST: resume outer SYN scan */
+            pit_sleep_ms(10);
+        }
+        /* ACK timed out: loop and look for a retransmitted SYN. */
+    }
+    return -1;
 }
 
 int net_tcp_shutdown(net_tcp_session_t *s, int how)

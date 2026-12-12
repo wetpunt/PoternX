@@ -217,6 +217,51 @@ void _start(void)
     if (got != pid || status_code(st) != 7) fail("cloexec closed on exec");
     uputs("exec: cloexec closed on exec\n");
 
+    /* TCP server: child accepts a connection from the host probe on the
+     * TAP network (tools/tcp_probe.py, started by check.sh), answers it. */
+    {
+        int lfd = usocket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 16) fail("server socket");
+        user_sockaddr_in_t ba;
+        for (u64 i = 0; i < sizeof(ba); i++) ((u8 *)&ba)[i] = 0;
+        ba.sin_family = AF_INET;
+        ((u8 *)&ba.sin_port)[0] = 18081 >> 8;
+        ((u8 *)&ba.sin_port)[1] = 18081 & 0xff;
+        ba.sin_addr[0] = 10; ba.sin_addr[2] = 2; ba.sin_addr[3] = 15;
+        if (ubind(lfd, &ba) != 0 || ulisten(lfd, 5) != 0) fail("server setup");
+        uputs("tcp server: listening 18081\n");
+
+        pid = ufork();
+        if (pid < 0) fail("fork server");
+        if (pid == 0) {
+            user_sockaddr_in_t pa;
+            u32 plen = sizeof(pa);
+            int afd = uaccept(lfd, &pa, &plen);
+            if (afd < 16) { uputs("tcp server child: accept failed\n"); uexit(21); }
+            uputs("tcp server child: accepted\n");
+            char rb[32];
+            i64 rn2 = urecv(afd, rb, sizeof(rb) - 1);
+            uputs("tcp server child: recv ");
+            uputu64((u64)(i64)rn2);
+            uputs("\n");
+            if (rn2 < 5) uexit(22);
+            rb[rn2] = 0;
+            int ok5 = 0;
+            for (i64 i = 0; i + 5 <= rn2; i++) {
+                if (rb[i] == 'p' && rb[i+1] == 'i' && rb[i+2] == 'n' &&
+                    rb[i+3] == 'g' && rb[i+4] == '5') ok5 = 1;
+            }
+            if (!ok5) uexit(23);
+            if (usend(afd, "pong5\n", 6) != 6) uexit(24);
+            uclose(afd);
+            uexit(0);
+        }
+        got = uwait4(pid, &st);
+        uclose(lfd);
+        if (got != pid || status_code(st) != 0) fail("tcp accept child");
+        uputs("tcp server: accept answered\n");
+    }
+
     uputs("process model ok\n");
     uexit(0);
 }

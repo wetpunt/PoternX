@@ -12,6 +12,8 @@ HTTPLOG=/tmp/poternx-http.log
 DNSLOG=/tmp/poternx-dns.log
 HPID=
 DPID=
+CPID=
+TCPLOG=/tmp/poternx-tcpserv.log
 
 [ -f "$IMG" ] || { echo "check: $IMG missing, run make first" >&2; exit 1; }
 
@@ -23,6 +25,10 @@ cleanup() {
   if [ -n "$DPID" ]; then
     kill $DPID 2>/dev/null
     wait $DPID 2>/dev/null
+  fi
+  if [ -n "$CPID" ]; then
+    kill $CPID 2>/dev/null
+    wait $CPID 2>/dev/null
   fi
   ip link set $TAP down 2>/dev/null
   ip tuntap del dev $TAP mode tap 2>/dev/null
@@ -84,6 +90,9 @@ send_cmd "runelf stat"
 send_cmd "runelf rm"
 send_cmd "runelf dir"
 send_cmd "runelf abi"
+rm -f "$TCPLOG"
+python3 tools/tcp_probe.py 10.0.2.15 18081 >"$TCPLOG" 2>&1 &
+CPID=$!
 send_cmd "runelf proc"
 send_cmd "mkdir /tmp"
 send_cmd "cd /tmp"
@@ -135,6 +144,8 @@ python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
 sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
+
+cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
   echo "FAIL: no serial output"
@@ -219,6 +230,13 @@ expect "fork: socket inherited"      "fork socket inheritance"
 expect "dup: socket shared"          "dup socket sharing"
 expect "exec: failed exec keeps fds" "failed execve keeps fds"
 expect "exec: cloexec closed on exec" "cloexec closed by execve"
+expect "bind: udp + nonblock recv ok" "bind UDP + nonblock recv"
+expect "listen: nonblock accept EAGAIN ok" "listen + nonblock accept"
+expect "sockopt: ok"                  "setsockopt/getsockopt"
+expect "nonblock: SOCK_NONBLOCK ok"   "SOCK_NONBLOCK + ENOTCONN"
+expect "tcp server: listening 18081"  "TCP server listen"
+expect "tcp server: accept answered"  "TCP server accept from host"
+expect "TCP_SERVE_OK"                 "guest TCP server over TAP" "$TCPLOG"
 expect "process model ok"            "process model self-test"
 expect "/tmp"                        "shell pwd in dir"
 expect "d tmp"                       "ls / shows dir"

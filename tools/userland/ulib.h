@@ -61,6 +61,12 @@ typedef long long          i64;
 #define SYS_PWRITE64   18
 #define SYS_FCNTL      72
 #define SYS_PIPE2      293
+#define SYS_BIND       49
+#define SYS_LISTEN     50
+#define SYS_ACCEPT     43
+#define SYS_ACCEPT4    288
+#define SYS_SETSOCKOPT 54
+#define SYS_GETSOCKOPT 55
 
 #define O_RDONLY    0
 #define O_WRONLY    1
@@ -89,6 +95,17 @@ typedef long long          i64;
 #define SOCK_DGRAM 2
 #define SOCK_NONBLOCK 0x800
 #define SOCK_CLOEXEC  0x80000
+
+#define SOL_SOCKET 1
+#define IPPROTO_TCP_U 6
+#define SO_REUSEADDR_U 2
+#define SO_TYPE_U 3
+#define SO_ERROR_U 4
+#define SO_RCVBUF_U 8
+#define SO_RCVTIMEO_U 20
+#define SO_SNDTIMEO_U 21
+#define TCP_NODELAY_U 1
+#define MSG_DONTWAIT_U 0x40
 
 #define SHUT_RD   0
 #define SHUT_WR   1
@@ -426,6 +443,47 @@ static inline i64 usend(int fd, const void *buf, u64 len)
 static inline i64 urecv(int fd, void *buf, u64 len)
 {
     return urecvfrom(fd, buf, len, 0, 0);
+}
+
+static inline i64 ubind(int fd, const user_sockaddr_in_t *addr)
+{
+    return sys3(SYS_BIND, (u64)fd, (u64)addr, sizeof(*addr));
+}
+
+static inline i64 ulisten(int fd, int backlog)
+{
+    return sys2(SYS_LISTEN, (u64)fd, (u64)backlog);
+}
+
+static inline int uaccept(int fd, user_sockaddr_in_t *addr, u32 *len)
+{
+    return (int)sys3(SYS_ACCEPT, (u64)fd, (u64)addr, (u64)len);
+}
+
+static inline int uaccept4(int fd, user_sockaddr_in_t *addr, u32 *len,
+                           int flags)
+{
+    return (int)sys6(SYS_ACCEPT4, (u64)fd, (u64)addr, (u64)len,
+                     (u64)flags, 0, 0);
+}
+
+static inline i64 usetsockopt(int fd, int level, int optname,
+                              const void *val, u32 len)
+{
+    return sys6(SYS_SETSOCKOPT, (u64)fd, (u64)level, (u64)optname,
+                (u64)val, len, 0);
+}
+
+static inline i64 ugetsockopt(int fd, int level, int optname,
+                              void *val, u32 *len)
+{
+    return sys6(SYS_GETSOCKOPT, (u64)fd, (u64)level, (u64)optname,
+                (u64)val, (u64)len, 0);
+}
+
+static inline i64 urecv_flags(int fd, void *buf, u64 len, int flags)
+{
+    return sys6(SYS_RECVFROM, (u64)fd, (u64)buf, len, (u64)flags, 0, 0);
 }
 
 static inline int ushutdown(int fd, int how)
