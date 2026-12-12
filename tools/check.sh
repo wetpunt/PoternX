@@ -52,6 +52,9 @@ python3 tools/local_dns.py 10.0.2.3 >"$DNSLOG" 2>&1 &
 DPID=$!
 sleep 0.5
 
+# Stamp a legacy v2 userfs snapshot into slot 0: boot must migrate it.
+python3 tools/make_legacy_userfs.py "$IMG"
+
 qemu-system-x86_64 -machine pc -m 256M -device virtio-vga -no-reboot -no-shutdown \
   -netdev tap,id=n0,ifname=$TAP,script=no,downscript=no \
   -device virtio-net-pci,netdev=n0 \
@@ -94,6 +97,7 @@ rm -f "$TCPLOG"
 python3 tools/tcp_probe.py 10.0.2.15 18081 >"$TCPLOG" 2>&1 &
 CPID=$!
 send_cmd "runelf proc"
+send_cmd "cat /legacy.txt"
 send_cmd "mkdir /tmp"
 send_cmd "cd /tmp"
 send_cmd "pwd"
@@ -241,6 +245,8 @@ expect "mmap: file shared flush ok"   "file-backed mmap shared flush"
 expect "pipe: writev/readv ok"        "pipe vector I/O"
 expect "TCP_SERVE_OK"                 "guest TCP server over TAP" "$TCPLOG"
 expect "pipe: vector blocking ok"     "blocking pipe readv/writev"
+expect "legacy-ok"                     "legacy userfs v2 migration"
+expect "userfs: 3 KiB file ok"         "userfs v3 4 KiB file cap"
 expect "process model ok"            "process model self-test"
 expect "/tmp"                        "shell pwd in dir"
 expect "d tmp"                       "ls / shows dir"

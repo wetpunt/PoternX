@@ -143,8 +143,8 @@ for ($attempt = 1; $attempt -le 4 -and -not $guiOk; $attempt++) {
         $accent = [int]$Matches[2]
     }
 
-    $ocr = & python $ocr $ppm 'opencode' | Out-String
-    $ocrOk = $ocr -match 'score='
+    $ocrOut = & python $ocr $ppm 'opencode' | Out-String
+    $ocrOk = $ocrOut -match 'score='
 
     if ($teal -gt 0 -and $accent -eq 0 -and $ocrOk) {
         $guiOk = $true

@@ -28,7 +28,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 | VBE linear framebuffer + graphics text console | working (1280x1024x32 in QEMU) |
 | VirtIO-GPU 2D display (virtio 1.0 PCI) | working (1600x900x32 in QEMU) |
 | Graphical desktop (teal palette) | working on both display backends |
-| RAM userfs v2 + disk snapshot | working (`savefs` commit, `loadfs` undo, autosave) |
+| RAM userfs v3 + disk snapshot | working (`savefs` commit, `loadfs` undo, autosave, v2 migration) |
 | VirtIO-Net (user-mode, poll-only) | working (`net`, `arp`, `ping`, `dns`) |
 | Embedded Noto Sans 10x16 in graphics mode | working (BIOS 8x16 fallback) |
 | Window / launcher animations | working on virtio-gpu (VBE stays immediate) |
@@ -74,6 +74,11 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   `munmap`/`execve`/exit) and vector I/O on pipes: `readv`/`writev` never
   block after making progress, so a restarted syscall cannot re-read or
   re-write earlier segments (small writes stay all-or-block).
+- **userfs v3 (main, after 1.3).** Files grow to 4 KiB each and snapshot
+  slots to 288 sectors (144 KiB) at LBA 4096/4384 with the commit header at
+  LBA 4672. A legacy v2 snapshot (128-sector slots, 1 KiB files) is still
+  found at boot and migrated to the new format on the next save; the
+  regression stamps a v2 fixture into the image to prove it.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -81,12 +86,13 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   matching, compression-pointer bounds and loop limits, and a resolver that
   discards spoofed or malformed replies while it keeps waiting. The offline
   regression feeds three deliberate decoys before the valid answer.
-- **Crash-safe storage.** RAM userfs v2 with two 64 KiB slots plus a commit
-  header at LBA 4352: write the inactive slot first, then flip the header.
-  `savefs`, `loadfs` (undo) and dirty autosave are exercised across reboots.
+- **Crash-safe storage.** RAM userfs v3 with two 144 KiB slots plus a commit
+  header at LBA 4672: write the inactive slot first, then flip the header.
+  `savefs`, `loadfs` (undo) and dirty autosave are exercised across reboots,
+  and a v2 snapshot is migrated automatically.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 104 checks, 0 failures, and
+- **Verified offline.** `make test` reports 106 checks, 0 failures, and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -384,9 +390,10 @@ Implemented Linux syscall numbers: `read`, `write`, `open`, `close`,
 `getsockopt`.
 The generated files in `tools/userland/fs` seed a small writable RAM fs.
 `runelf writefile` creates `/notes.txt`, `runelf cat` reads it back and
-`runelf ls` lists the root through `getdents64`. Files are capped at 1 KiB
-each. Two 64 KiB snapshot slots live at LBA 4096 and 4224 in `poternx.img`,
-with a one-sector commit header at LBA 4352. `savefs` writes the inactive slot
+`runelf ls` lists the root through `getdents64`. Files are capped at 4 KiB
+each. Two 144 KiB snapshot slots live at LBA 4096 and 4384 in `poternx.img`,
+with a one-sector commit header at LBA 4672 (a legacy v2 snapshot at the old
+128-sector layout is migrated on boot). `savefs` writes the inactive slot
 and flips the header, so a torn write cannot destroy the last good state;
 `loadfs` restores the previous snapshot as an undo, and the kernel loads the
 current valid snapshot at boot. Any shell or userfs mutation is flushed

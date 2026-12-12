@@ -10,9 +10,12 @@
 #define USER_BRK_BASE  0x2010000ULL
 #define USER_BRK_LIMIT 0x21E0000ULL
 
-/* Persistent userfs snapshot: LBA 4096 (2 MiB), 128 sectors (64 KiB). */
+/* Persistent userfs snapshot v3: LBA 4096 (2 MiB), 288 sectors (144 KiB)
+ * per slot; slots at 4096/4384, commit header at 4672. The v2 layout
+ * (128-sector slots at 4096/4224, header at 4352, 1 KiB files) is still
+ * read and migrated on load. */
 #define USERFS_DISK_LBA            4096u
-#define USERFS_DISK_SLOT_SECTORS   128u
+#define USERFS_DISK_SLOT_SECTORS   288u
 #define USERFS_DISK_SLOTS          2u
 #define USERFS_DISK_HEADER_LBA     (USERFS_DISK_LBA + USERFS_DISK_SLOT_SECTORS * USERFS_DISK_SLOTS)
 #define USERFS_DISK_SECTORS        (USERFS_DISK_SLOT_SECTORS * USERFS_DISK_SLOTS)

@@ -330,6 +330,23 @@ void _start(void)
         uputs("pipe: writev/readv ok\n");
     }
 
+    /* --- ABI batch 7: userfs v3 files up to 4 KiB --- */
+    {
+        int bfd = uopen("/big7.txt", O_CREAT | O_RDWR | O_TRUNC);
+        if (bfd < 0) fail("big file open");
+        static char big[3000];
+        for (u64 i = 0; i < sizeof(big); i++) big[i] = (char)('A' + (i % 26));
+        if (uwrite(bfd, big, sizeof(big)) != (i64)sizeof(big)) {
+            fail("big file write");
+        }
+        char spot[8];
+        if (upread(bfd, spot, 4, 2996) != 4 ||
+            !bytes_are((const u8 *)spot, "GHIJ", 4)) fail("big file tail");
+        uclose(bfd);
+        uunlink("/big7.txt");
+        uputs("userfs: 3 KiB file ok\n");
+    }
+
     uputs("abi4 ok\n");
     uexit(0);
     for (;;) __asm__ volatile("hlt");

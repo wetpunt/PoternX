@@ -156,7 +156,7 @@
 #define USERFS_MAX_FDS  8
 #define USERFS_MAX_FILES 32
 #define USERFS_NAME_MAX 64
-#define USERFS_FILE_CAP 1024
+#define USERFS_FILE_CAP 4096
 
 #define O_ACCMODE   3u
 #define O_RDONLY    0u
@@ -645,6 +645,7 @@ void userfs_kernel_init(void)
 #define USERFS_DISK_MAGIC     0x31534650u   /* "PFS1" */
 #define USERFS_DISK_VERSION   1u            /* legacy */
 #define USERFS_DISK_VERSION2  2u            /* adds trailing generation */
+#define USERFS_DISK_VERSION3  3u            /* 4 KiB files, 288-sector slots */
 #define USERFS_HDR_MAGIC      0x32534650u   /* "PFS2" */
 #define USERFS_HDR_VERSION    1u
 #define USERFS_HDR_SIZE       512u
@@ -729,7 +730,8 @@ static int userfs_slot_valid(userfs_disk_t *d)
 
     if (d->magic != USERFS_DISK_MAGIC ||
         (d->version != USERFS_DISK_VERSION &&
-         d->version != USERFS_DISK_VERSION2)) return 0;
+         d->version != USERFS_DISK_VERSION2 &&
+         d->version != USERFS_DISK_VERSION3)) return 0;
     if (stored != calc) return 0;
     if (!d->initialized) return 0;
     if (d->count > USERFS_MAX_FILES) return 0;
@@ -766,6 +768,34 @@ void userfs_mark_dirty(void)
     g_userfs_dirty = 1;
 }
 
+/* The PIO driver takes at most 255 sectors per command, so a 288-sector
+ * v3 slot moves in 128-sector chunks. */
+static int userfs_disk_read_slot(u32 slot, void *buf)
+{
+    u32 done = 0;
+    while (done < USERFS_DISK_SLOT_SECTORS) {
+        u32 chunk = USERFS_DISK_SLOT_SECTORS - done;
+        if (chunk > 128u) chunk = 128u;
+        if (ata_read_sectors(USERFS_SLOT_LBA(slot) + done, (u16)chunk,
+                             (u8 *)buf + done * 512u) != 0) return -1;
+        done += chunk;
+    }
+    return 0;
+}
+
+static int userfs_disk_write_slot(u32 slot, const void *buf)
+{
+    u32 done = 0;
+    while (done < USERFS_DISK_SLOT_SECTORS) {
+        u32 chunk = USERFS_DISK_SLOT_SECTORS - done;
+        if (chunk > 128u) chunk = 128u;
+        if (ata_write_sectors(USERFS_SLOT_LBA(slot) + done, (u16)chunk,
+                              (const u8 *)buf + done * 512u) != 0) return -1;
+        done += chunk;
+    }
+    return 0;
+}
+
 int userfs_save(void)
 {
     userfs_init();
@@ -779,9 +809,9 @@ int userfs_save(void)
         g_userfs_gen[0] = h->gen[0];
         g_userfs_gen[1] = h->gen[1];
     } else {
+        /* No v3 header yet (fresh or migrated image): keep any generation
+         * numbers a legacy load recovered, so they stay monotonic. */
         g_userfs_active = 0;
-        g_userfs_gen[0] = 0;
-        g_userfs_gen[1] = 0;
     }
 
     u32 slot = have_header ? (g_userfs_active ^ 1u) : 0u;
@@ -791,7 +821,7 @@ int userfs_save(void)
     userfs_disk_t *d = &g_userfs_disk.fs;
     memset(g_userfs_disk.raw, 0, sizeof(g_userfs_disk.raw));
     d->magic = USERFS_DISK_MAGIC;
-    d->version = USERFS_DISK_VERSION2;
+    d->version = USERFS_DISK_VERSION3;
     d->initialized = 1;
     d->generation = generation;
     memcpy(d->cwd, g_userfs_cwd, strlen(g_userfs_cwd) + 1);
@@ -805,8 +835,7 @@ int userfs_save(void)
     d->count = n;
     d->checksum = userfs_checksum(d, USERFS_DISK_CORE_SIZE);
 
-    if (ata_write_sectors(USERFS_SLOT_LBA(slot), USERFS_DISK_SLOT_SECTORS,
-                          g_userfs_disk.raw) != 0) return -1;
+    if (userfs_disk_write_slot(slot, g_userfs_disk.raw) != 0) return -1;
 
     memset(g_userfs_header.raw, 0, sizeof(g_userfs_header.raw));
     h->magic = USERFS_HDR_MAGIC;
@@ -832,6 +861,103 @@ int userfs_autosave(void)
     return userfs_save();
 }
 
+/* Legacy v2 layout: 128-sector slots at 4096/4224, header at 4352,
+ * 32 files of at most 1 KiB. Read once and migrate into the v3 RAM fs;
+ * the next save writes the new format. */
+#define USERFS_LEGACY_SLOT_SECTORS 128u
+#define USERFS_LEGACY_FILE_CAP     1024u
+#define USERFS_LEGACY_HEADER_LBA   4352u
+#define USERFS_LEGACY_SLOT_LBA(s)  (4096u + (u32)(s) * USERFS_LEGACY_SLOT_SECTORS)
+
+typedef struct {
+    int used;
+    int type;
+    char name[USERFS_NAME_MAX];
+    char data[USERFS_LEGACY_FILE_CAP];
+    u32 size;
+} PACKED userfs_legacy_slot_t;
+
+typedef struct {
+    u32 magic;
+    u32 version;
+    u32 initialized;
+    u32 count;
+    u32 checksum;
+    char cwd[USERFS_NAME_MAX];
+    userfs_legacy_slot_t slots[USERFS_MAX_FILES];
+    u32 generation;
+} PACKED userfs_legacy_disk_t;
+
+#define USERFS_LEGACY_CORE_SIZE (sizeof(userfs_legacy_disk_t) - sizeof(u32))
+
+static int userfs_legacy_valid(userfs_legacy_disk_t *d)
+{
+    u32 stored = d->checksum;
+    d->checksum = 0;
+    u32 calc = userfs_checksum(d, USERFS_LEGACY_CORE_SIZE);
+    d->checksum = stored;
+    if (d->magic != USERFS_DISK_MAGIC ||
+        (d->version != USERFS_DISK_VERSION &&
+         d->version != USERFS_DISK_VERSION2)) return 0;
+    if (stored != calc || !d->initialized) return 0;
+    if (d->count > USERFS_MAX_FILES) return 0;
+    if (!userfs_bounded_string(d->cwd, sizeof(d->cwd))) return 0;
+    for (u32 i = 0; i < d->count; i++) {
+        userfs_legacy_slot_t *s = &d->slots[i];
+        if (!s->used) return 0;
+        if (s->type != USERFS_T_FILE && s->type != USERFS_T_DIR) return 0;
+        if (!userfs_bounded_string(s->name, sizeof(s->name))) return 0;
+        if (s->size > USERFS_LEGACY_FILE_CAP) return 0;
+    }
+    return 1;
+}
+
+/* Returns 0 when a legacy snapshot was applied, 1 when none is usable. */
+static int userfs_load_legacy(int prefer_previous)
+{
+    userfs_disk_header_t *h = &g_userfs_header.hdr;
+    u32 active = 0;
+    int have_header = 0;
+    if (ata_read_sectors(USERFS_LEGACY_HEADER_LBA, 1,
+                         g_userfs_header.raw) == 0 &&
+        userfs_header_valid(h)) {
+        have_header = 1;
+        active = h->active;
+        g_userfs_gen[0] = h->gen[0];
+        g_userfs_gen[1] = h->gen[1];
+    }
+
+    userfs_legacy_disk_t *d = (userfs_legacy_disk_t *)g_userfs_disk.raw;
+    u32 start = have_header && prefer_previous ? (active ^ 1u) : active;
+    for (u32 attempt = 0; attempt < USERFS_DISK_SLOTS; attempt++) {
+        u32 slot = (start + attempt) & 1u;
+        if (ata_read_sectors(USERFS_LEGACY_SLOT_LBA(slot),
+                             USERFS_LEGACY_SLOT_SECTORS,
+                             g_userfs_disk.raw) != 0) return -1;
+        if (!userfs_legacy_valid(d)) continue;
+
+        userfs_init();
+        memset(g_userfs, 0, sizeof(g_userfs));
+        for (u32 i = 0; i < d->count; i++) {
+            userfs_legacy_slot_t *src = &d->slots[i];
+            userfs_slot_t *dst = &g_userfs[i];
+            dst->used = 1;
+            dst->type = src->type;
+            memcpy(dst->name, src->name, sizeof(dst->name));
+            memcpy(dst->data, src->data, src->size);
+            dst->size = src->size;
+        }
+        char norm[USERFS_NAME_MAX];
+        int r = userfs_normalize(d->cwd, norm);
+        strcpy(g_userfs_cwd, r == 0 ? norm : "/");
+        reset_user_files();
+        g_userfs_active = slot;
+        g_userfs_dirty = 1;                 /* pending migration to v3 */
+        return 0;
+    }
+    return 1;
+}
+
 static int userfs_load_from(int prefer_previous)
 {
     userfs_disk_header_t *h = &g_userfs_header.hdr;
@@ -849,33 +975,30 @@ static int userfs_load_from(int prefer_previous)
         u32 start = prefer_previous ? (g_userfs_active ^ 1u) : g_userfs_active;
         for (u32 attempt = 0; attempt < USERFS_DISK_SLOTS; attempt++) {
             u32 slot = (start + attempt) & 1u;
-            if (ata_read_sectors(USERFS_SLOT_LBA(slot), USERFS_DISK_SLOT_SECTORS,
-                                 g_userfs_disk.raw) != 0) return -1;
+            if (userfs_disk_read_slot(slot, g_userfs_disk.raw) != 0) return -1;
             if (!userfs_slot_valid(d)) continue;
             userfs_apply_slot(d);
             g_userfs_active = slot;
             g_userfs_dirty = 0;
             return 0;
         }
-        return 1;
+        return userfs_load_legacy(prefer_previous);
     }
 
     /* No usable commit header: pick the newest valid slot by generation. */
     int best = -1;
     u32 best_gen = 0;
     for (u32 slot = 0; slot < USERFS_DISK_SLOTS; slot++) {
-        if (ata_read_sectors(USERFS_SLOT_LBA(slot), USERFS_DISK_SLOT_SECTORS,
-                             g_userfs_disk.raw) != 0) return -1;
+        if (userfs_disk_read_slot(slot, g_userfs_disk.raw) != 0) return -1;
         if (!userfs_slot_valid(d)) continue;
         if (best < 0 || d->generation >= best_gen) {
             best = (int)slot;
             best_gen = d->generation;
         }
     }
-    if (best < 0) return 1;
+    if (best < 0) return userfs_load_legacy(prefer_previous);
 
-    if (ata_read_sectors(USERFS_SLOT_LBA((u32)best), USERFS_DISK_SLOT_SECTORS,
-                         g_userfs_disk.raw) != 0) return -1;
+    if (userfs_disk_read_slot((u32)best, g_userfs_disk.raw) != 0) return -1;
     userfs_apply_slot(d);
     g_userfs_active = (u32)best;
     g_userfs_gen[(u32)best] = best_gen;
