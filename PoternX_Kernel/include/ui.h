@@ -16,6 +16,8 @@ typedef struct {
 } ui_rect_t;
 
 int  ui_init(void);
+/* Re-read the framebuffer geometry after a runtime mode switch. */
+int  ui_refresh(void);
 u32  ui_width(void);
 u32  ui_height(void);
 

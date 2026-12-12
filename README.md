@@ -126,6 +126,14 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   image rides along as the snapshot disk, since userfs slots at LBA
   4096 must not live inside the ESP. A fifth `check.sh` boot exercises
   it whenever OVMF is present.
+- **Runtime display modes (main, after 1.3).** On the virtio-gpu backend
+  the scanout can be recreated at 800x600, 1024x576, 1024x768, 1280x720,
+  1280x800 or 1600x900 — from **Settings → Display** or with the shell's
+  `video WxH` command; windows, the mouse bounds and the wallpaper are
+  re-clamped to the new size, and a rejected mode keeps the old scanout.
+  The PotLoader VBE and UEFI GOP framebuffers stay at the mode the
+  bootloader/firmware chose, so Settings shows them as fixed and window
+  transitions apply instantly there instead of animating.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -138,9 +146,10 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   `savefs`, `loadfs` (undo) and dirty autosave are exercised across reboots,
   and a v2 snapshot is migrated automatically.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
-  the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 119 checks, 0 failures
-  (116 without OVMF, which skips the UEFI boot), and
+  the last fallback; animations only run on the virtio-gpu backend — on
+  VBE/GOP the desktop applies window changes immediately.
+- **Verified offline.** `make test` reports 123 checks, 0 failures
+  (120 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 

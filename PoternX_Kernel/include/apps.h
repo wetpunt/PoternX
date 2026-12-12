@@ -15,6 +15,7 @@
 #define APP_EVENT_ACCENT 1
 #define APP_EVENT_EXIT    2
 #define APP_EVENT_HANDLED 4
+#define APP_EVENT_RESOLUTION 8
 
 typedef struct app_state {
     int kind;
@@ -72,6 +73,8 @@ typedef struct app_state {
 
     /* Settings */
     int  accent_idx;
+    int  res_idx;      /* selected entry in the gfx mode table */
+    int  res_error;    /* last mode switch failed (shown in Settings) */
 
     /* Rock Paper Scissors */
     int  rps_player;       /* 0 rock, 1 paper, 2 scissors */

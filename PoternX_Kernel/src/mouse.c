@@ -102,6 +102,27 @@ static void flush_output(void)
     }
 }
 
+void mouse_set_screen(u32 w, u32 h)
+{
+    if (w == 0 || h == 0) {
+        return;
+    }
+    screen_w = w;
+    screen_h = h;
+    if (cur_x < 0) {
+        cur_x = 0;
+    }
+    if (cur_y < 0) {
+        cur_y = 0;
+    }
+    if (cur_x >= (i32)w) {
+        cur_x = (i32)w - 1;
+    }
+    if (cur_y >= (i32)h) {
+        cur_y = (i32)h - 1;
+    }
+}
+
 void mouse_init(u32 w, u32 h)
 {
     u8 status;

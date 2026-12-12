@@ -59,6 +59,12 @@ int ui_init(void)
     return 1;
 }
 
+int ui_refresh(void)
+{
+    ready = 0;
+    return ui_init();
+}
+
 u32 ui_width(void)  { return fw; }
 u32 ui_height(void) { return fh; }
 

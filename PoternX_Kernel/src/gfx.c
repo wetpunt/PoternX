@@ -480,6 +480,89 @@ void gfx_flush_all(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Runtime mode switching (virtio-gpu only)                            */
+/* ------------------------------------------------------------------ */
+
+static const gfx_mode_t gfx_modes[] = {
+    { 800,  600 },
+    { 1024, 576 },
+    { 1024, 768 },
+    { 1280, 720 },
+    { 1280, 800 },
+    { 1600, 900 },
+};
+
+int gfx_mode_count(void)
+{
+    return (int)(sizeof(gfx_modes) / sizeof(gfx_modes[0]));
+}
+
+int gfx_mode_at(int index, u32 *width, u32 *height)
+{
+    if (index < 0 || index >= gfx_mode_count()) {
+        return -1;
+    }
+    if (width) {
+        *width = gfx_modes[index].width;
+    }
+    if (height) {
+        *height = gfx_modes[index].height;
+    }
+    return 0;
+}
+
+int gfx_mode_index(u32 width, u32 height)
+{
+    for (int i = 0; i < gfx_mode_count(); i++) {
+        if (gfx_modes[i].width == width && gfx_modes[i].height == height) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int gfx_current_mode_index(void)
+{
+    return gfx_mode_index(fb_w, fb_h);
+}
+
+int gfx_set_resolution(u32 width, u32 height)
+{
+    if (!ready || backend != 2) {
+        return -1;
+    }
+    if (gfx_mode_index(width, height) < 0) {
+        return -1;
+    }
+    if (width == fb_w && height == fb_h) {
+        return 0;
+    }
+    if (vgpu_set_resolution(width, height) < 0) {
+        return -1;
+    }
+
+    fb_w     = vgpu_width();
+    fb_h     = vgpu_height();
+    fb_pitch = vgpu_pitch();
+    /* fb itself, bpp and channel positions do not change on switch. */
+    cols = fb_w / font_w;
+    rows = fb_h / font_h;
+    if (cols == 0 || rows == 0) {
+        return -1;
+    }
+    if (cur_x >= cols) {
+        cur_x = cols - 1;
+    }
+    if (cur_y >= rows) {
+        cur_y = rows - 1;
+    }
+    cursor_drawn = 0;
+    dirty_x0 = dirty_y0 = dirty_x1 = dirty_y1 = 0;
+    gfx_clear();
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Drawing primitives                                                  */
 /* ------------------------------------------------------------------ */
 

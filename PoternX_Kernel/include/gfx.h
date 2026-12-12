@@ -16,6 +16,17 @@ const char *gfx_backend_name(void);
 void gfx_flush(void);
 void gfx_flush_all(void);
 
+/* Runtime mode switching exists only on the virtio-gpu backend: the
+ * VBE and GOP modes are fixed by PotLoader/firmware before the kernel
+ * starts.  gfx_set_resolution() returns 0 on success and -1 when the
+ * backend cannot switch or the mode is not in the table below. */
+typedef struct { u32 width, height; } gfx_mode_t;
+int  gfx_mode_count(void);
+int  gfx_mode_at(int index, u32 *width, u32 *height);
+int  gfx_mode_index(u32 width, u32 height);   /* -1 when not listed */
+int  gfx_current_mode_index(void);            /* -1 when not listed */
+int  gfx_set_resolution(u32 width, u32 height);
+
 void gfx_clear(void);
 void gfx_home(void);
 void gfx_set_cursor_enabled(int enabled);

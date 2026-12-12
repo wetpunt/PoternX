@@ -103,6 +103,7 @@ typedef struct {
 #define GPU_CMD_RESOURCE_FLUSH          0x0104
 #define GPU_CMD_TRANSFER_TO_HOST_2D     0x0105
 #define GPU_CMD_RESOURCE_ATTACH_BACKING 0x0106
+#define GPU_CMD_RESOURCE_DETACH_BACKING 0x0107
 
 #define GPU_RESP_OK_NODATA      0x1100
 #define GPU_RESP_OK_DISPLAY_INFO 0x1101
@@ -501,6 +502,88 @@ static int vgpu_set_scanout(void)
     s.scanout_id = 0;
     s.resource_id = VGPU_RESOURCE_ID;
     return vgpu_cmd(&s, sizeof(s)) < 0 ? -1 : 0;
+}
+
+static int vgpu_detach_backing(void)
+{
+    gpu_unref_t d;
+
+    memset(&d, 0, sizeof(d));
+    d.hdr.type = GPU_CMD_RESOURCE_DETACH_BACKING;
+    d.resource_id = VGPU_RESOURCE_ID;
+    return vgpu_cmd(&d, sizeof(d)) < 0 ? -1 : 0;
+}
+
+static int vgpu_unref(void)
+{
+    gpu_unref_t u;
+
+    memset(&u, 0, sizeof(u));
+    u.hdr.type = GPU_CMD_RESOURCE_UNREF;
+    u.resource_id = VGPU_RESOURCE_ID;
+    return vgpu_cmd(&u, sizeof(u)) < 0 ? -1 : 0;
+}
+
+/* (Re)create the scanout resource at the current g_width/g_height. */
+static int vgpu_build_surface(void)
+{
+    if (vgpu_create_2d() < 0 || vgpu_attach_backing() < 0 ||
+        vgpu_set_scanout() < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int vgpu_set_resolution(u32 width, u32 height)
+{
+    u32 old_w, old_h, old_pitch;
+
+    if (!g_up) {
+        return -1;
+    }
+    if (width < 640 || width > VGPU_MAX_WIDTH ||
+        height < 480 || height > VGPU_MAX_HEIGHT) {
+        return -1;
+    }
+    if (width == g_width && height == g_height) {
+        return 0;
+    }
+
+    old_w = g_width;
+    old_h = g_height;
+    old_pitch = g_pitch;
+
+    /* Detach + unref the old resource, then build the new one.  If the
+     * host rejects any step, rebuild the old mode so the desktop is
+     * never left without a scanout. */
+    if (vgpu_detach_backing() < 0 || vgpu_unref() < 0) {
+        goto restore;
+    }
+    g_width = width;
+    g_height = height;
+    g_pitch = width * 4;
+    if (vgpu_build_surface() < 0) {
+        goto restore;
+    }
+    serial_write("virtio-gpu: surface resized to ");
+    log_u32(g_width);
+    serial_putc('x');
+    log_u32(g_height);
+    serial_write("\n");
+    vgpu_flush(0, 0, (i32)g_width, (i32)g_height);
+    return 0;
+
+restore:
+    g_width = old_w;
+    g_height = old_h;
+    g_pitch = old_pitch;
+    if (vgpu_build_surface() < 0) {
+        log_str("surface restore after failed resize failed");
+        g_up = 0;
+        return -1;
+    }
+    vgpu_flush(0, 0, (i32)g_width, (i32)g_height);
+    return -1;
 }
 
 static void vgpu_query_display(void)

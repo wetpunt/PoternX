@@ -1384,6 +1384,121 @@ static void handle_key(int key)
     }
 }
 
+static void clamp_windows_to_screen(void)
+{
+    for (int i = 0; i < MAX_WIN; i++) {
+        window_t *w = &wins[i];
+        i32 max_w, max_h;
+
+        if (!w->used) {
+            continue;
+        }
+        w->anim_kind = 0;
+        w->closing = 0;
+        max_w = scr_w - 16;
+        max_h = scr_h - PANEL_H - 16;
+        if (max_w < w->min_w) {
+            max_w = w->min_w;
+        }
+        if (max_h < w->min_h) {
+            max_h = w->min_h;
+        }
+        if (w->maximized) {
+            w->x = 0;
+            w->y = 0;
+            w->w = scr_w;
+            w->h = scr_h - PANEL_H;
+        } else {
+            if (w->w > max_w) {
+                w->w = max_w;
+            }
+            if (w->h > max_h) {
+                w->h = max_h;
+            }
+            if (w->w < w->min_w) {
+                w->w = w->min_w;
+            }
+            if (w->h < w->min_h) {
+                w->h = w->min_h;
+            }
+            w->x = clampi(w->x, 8, scr_w - w->w - 16 >= 8 ? scr_w - w->w - 16 : 8);
+            w->y = clampi(w->y, 8,
+                          scr_h - PANEL_H - w->h - 16 >= 8
+                              ? scr_h - PANEL_H - w->h - 16
+                              : 8);
+        }
+        if (w->rw > 0 && w->rh > 0) {
+            if (w->rw > max_w) {
+                w->rw = max_w;
+            }
+            if (w->rh > max_h) {
+                w->rh = max_h;
+            }
+            w->rx = clampi(w->rx, 8, scr_w - w->rw - 16 >= 8 ? scr_w - w->rw - 16 : 8);
+            w->ry = clampi(w->ry, 8,
+                           scr_h - PANEL_H - w->rh - 16 >= 8
+                               ? scr_h - PANEL_H - w->rh - 16
+                               : 8);
+        }
+    }
+}
+
+/* Settings asked for a new display mode: switch the backend first,
+ * then re-derive every cached geometry (ui canvas, mouse bounds,
+ * desktop icon grid, wallpaper LUTs) and pull all windows back
+ * inside the new screen.  On failure the old mode stays in place. */
+static void apply_resolution(int idx)
+{
+    window_t *w = &wins[idx];
+    u32 mw, mh;
+    int cur;
+
+    if (gfx_mode_at(w->st.res_idx, &mw, &mh) < 0) {
+        w->st.res_error = 1;
+        dirty = 1;
+        return;
+    }
+    if (gfx_set_resolution(mw, mh) < 0) {
+        w->st.res_error = 1;
+        cur = gfx_current_mode_index();
+        if (cur >= 0) {
+            w->st.res_idx = cur;
+        }
+        dirty = 1;
+        return;
+    }
+    w->st.res_error = 0;
+    if (!ui_refresh()) {
+        w->st.res_error = 1;
+        dirty = 1;
+        return;
+    }
+    scr_w = (i32)ui_width();
+    scr_h = (i32)ui_height();
+    mouse_set_screen((u32)scr_w, (u32)scr_h);
+
+    icon_rows = (scr_h - 18 - PANEL_H - 26) / ICON_CELL_H;
+    if (icon_rows < 1) {
+        icon_rows = 1;
+    }
+    wallpaper_free();
+    wallpaper_init();
+
+    cur = gfx_current_mode_index();
+    for (int i = 0; i < MAX_WIN; i++) {
+        if (wins[i].used && wins[i].app == APP_SETTINGS && cur >= 0) {
+            wins[i].st.res_idx = cur;
+            wins[i].st.res_error = 0;
+        }
+    }
+    clamp_windows_to_screen();
+    launcher_open = 0;
+    launcher_anim = 0;
+    launcher_anim_start = 0;
+    drag_idx = -1;
+    dirty = 1;
+}
+
 static void handle_mouse(int press, int release, int down, int wheel, i32 mx, i32 my)
 {
     if (drag_idx >= 0) {
@@ -1415,6 +1530,9 @@ static void handle_mouse(int press, int release, int down, int wheel, i32 mx, i3
         ui_rect_t cr = win_content(&wins[focus]);
         int r = apps_mouse(wins[focus].app, &wins[focus].st, cr,
                            mx, my, press, release, down, wheel, accent_color());
+        if (r & APP_EVENT_RESOLUTION) {
+            apply_resolution(focus);
+        }
         if (r & APP_EVENT_ACCENT) {
             accent_idx = wins[focus].st.accent_idx % 6;
         }

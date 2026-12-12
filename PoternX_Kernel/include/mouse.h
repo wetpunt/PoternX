@@ -5,6 +5,8 @@
 /* PS/2 mouse on IRQ12 (the i8042 auxiliary port). */
 
 void mouse_init(u32 screen_w, u32 screen_h);
+/* Clamp the cursor into a new screen size after a mode switch. */
+void mouse_set_screen(u32 screen_w, u32 screen_h);
 void mouse_irq(void);
 
 int  mouse_present(void);

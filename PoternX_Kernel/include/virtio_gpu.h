@@ -28,6 +28,11 @@ int  vgpu_init(void);
 void vgpu_shutdown(void);
 int  vgpu_active(void);
 
+/* Recreate the 2D resource at a new size (Settings / "video WxH").
+ * Returns 0 on success, -1 when virtio-gpu is not the backend or the
+ * host rejected the new mode (the old surface is restored then). */
+int  vgpu_set_resolution(u32 width, u32 height);
+
 u8  *vgpu_framebuffer(void);
 u32  vgpu_width(void);
 u32  vgpu_height(void);

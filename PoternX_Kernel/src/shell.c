@@ -52,7 +52,7 @@ static void cmd_help(void)
     kputs("  mem               physical memory and heap statistics\n");
     kputs("  heap              heap block dump\n");
     kputs("  cpu               CPUID vendor/brand/features\n");
-    kputs("  video             framebuffer and console details\n");
+    kputs("  video [WxH]       framebuffer details / set mode (virtio-gpu)\n");
     kputs("  net / net arp     adapter status / ARP test\n");
     kputs("  ping [host]       ICMP echo test via virtio-net\n");
     kputs("  dns [name]        UDP DNS lookup (default localhost)\n");
@@ -143,9 +143,48 @@ static void cmd_snow(void)
     kputs("        the snow falls on long mode\n");
 }
 
-static void cmd_video(void)
+static void video_print_modes(void)
+{
+    kputs("modes   :");
+    for (int i = 0; i < gfx_mode_count(); i++) {
+        u32 w, h;
+        gfx_mode_at(i, &w, &h);
+        kprintf(" %ux%u", w, h);
+    }
+    kputs("\n");
+}
+
+static int parse_mode_arg(const char *s, u32 *w, u32 *h)
+{
+    u32 a = 0, b = 0;
+    if (!s || !*s) {
+        return -1;
+    }
+    while (*s >= '0' && *s <= '9') {
+        a = a * 10 + (u32)(*s++ - '0');
+    }
+    if (*s != 'x' && *s != 'X') {
+        return -1;
+    }
+    s++;
+    while (*s >= '0' && *s <= '9') {
+        b = b * 10 + (u32)(*s++ - '0');
+    }
+    if (*s != '\0' || a == 0 || b == 0) {
+        return -1;
+    }
+    *w = a;
+    *h = b;
+    return 0;
+}
+
+static void cmd_video(char **argv, int argc)
 {
     if (!g_bootinfo || !g_bootinfo->fb_available) {
+        if (argc > 1) {
+            kputs("video   : no linear framebuffer to switch\n");
+            return;
+        }
         kprintf("video   : VGA text %ux%u at 0x00000000000b8000\n",
                 g_bootinfo ? g_bootinfo->vga_width : 80,
                 g_bootinfo ? g_bootinfo->vga_height : 25);
@@ -153,19 +192,46 @@ static void cmd_video(void)
         return;
     }
 
-    u64 bytes = (u64)gfx_pitch() * gfx_height();
+    if (argc > 1) {
+        u32 w, h;
+        if (gfx_backend() != 2) {
+            kputs("video   : mode is fixed by bootloader/firmware on this backend\n");
+            kputs("          virtio-gpu required to switch at runtime\n");
+            return;
+        }
+        if (parse_mode_arg(argv[1], &w, &h) < 0 ||
+            gfx_mode_index(w, h) < 0) {
+            kprintf("video   : unsupported mode '%s'\n", argv[1]);
+            video_print_modes();
+            return;
+        }
+        if (gfx_set_resolution(w, h) < 0) {
+            kprintf("video   : mode set to %ux%u failed, previous mode kept\n", w, h);
+            return;
+        }
+        kprintf("video   : mode set to %ux%u (virtio-gpu)\n", gfx_width(), gfx_height());
+        return;
+    }
 
-    kprintf("video   : linear framebuffer %ux%u @ %p\n",
-            gfx_width(), gfx_height(), (void *)(uintptr_t)gfx_addr());
-    kprintf("pixel   : %u bpp, pitch %u bytes, %llu KiB\n",
-            gfx_bpp(), gfx_pitch(), bytes / 1024);
-    kprintf("masks   : R%u@%u G%u@%u B%u@%u\n",
-            g_bootinfo->fb_red_size,   g_bootinfo->fb_red_pos,
-            g_bootinfo->fb_green_size, g_bootinfo->fb_green_pos,
-            g_bootinfo->fb_blue_size,  g_bootinfo->fb_blue_pos);
-    kprintf("console : %ux%u cells, %s font at %p\n",
-            gfx_cols(), gfx_rows(), gfx_font_name(),
-            (void *)(uintptr_t)g_bootinfo->font_addr);
+    {
+        u64 bytes = (u64)gfx_pitch() * gfx_height();
+
+        kprintf("video   : linear framebuffer %ux%u @ %p\n",
+                gfx_width(), gfx_height(), (void *)(uintptr_t)gfx_addr());
+        kprintf("pixel   : %u bpp, pitch %u bytes, %llu KiB\n",
+                gfx_bpp(), gfx_pitch(), bytes / 1024);
+        kprintf("masks   : R%u@%u G%u@%u B%u@%u\n",
+                g_bootinfo->fb_red_size,   g_bootinfo->fb_red_pos,
+                g_bootinfo->fb_green_size, g_bootinfo->fb_green_pos,
+                g_bootinfo->fb_blue_size,  g_bootinfo->fb_blue_pos);
+        kprintf("console : %ux%u cells, %s font at %p\n",
+                gfx_cols(), gfx_rows(), gfx_font_name(),
+                (void *)(uintptr_t)g_bootinfo->font_addr);
+        if (gfx_backend() == 2) {
+            video_print_modes();
+            kputs("          use 'video WxH' (e.g. video 1280x720) to switch\n");
+        }
+    }
 }
 
 static void net_put16(u8 *p, u16 v)
@@ -332,7 +398,7 @@ void shell_execute_line(char *line)
     } else if (!strcmp(cmd, "cpu")) {
         cpu_print_info();
     } else if (!strcmp(cmd, "video")) {
-        cmd_video();
+        cmd_video(argv, argc);
     } else if (!strcmp(cmd, "net")) {
         cmd_net(argv, argc);
     } else if (!strcmp(cmd, "ping")) {

@@ -406,6 +406,10 @@ void apps_init(app_state_t *st, int app)
     memset(st, 0, sizeof(*st));
     st->kind = app;
     st->accent_idx = 0;
+    {
+        int mi = gfx_current_mode_index();
+        st->res_idx = mi >= 0 ? mi : gfx_mode_count() - 1;
+    }
     st->last_tick = pit_uptime_ms();
     st->brush = 0xE74C3C;
     st->url_status = 0;
@@ -963,6 +967,21 @@ static ui_rect_t accent_swatch(ui_rect_t c, int i)
     return r;
 }
 
+/* Display section: three mode buttons per row.  The section's top is
+ * fixed relative to the content rect so draw and hit-test agree. */
+#define SETTINGS_DISPLAY_Y 200
+#define SETTINGS_SYSTEM_Y  312
+
+static ui_rect_t res_button(ui_rect_t c, int i)
+{
+    ui_rect_t r;
+    r.x = c.x + 18 + (i % 3) * 168;
+    r.y = c.y + SETTINGS_DISPLAY_Y + 32 + (i / 3) * 36;
+    r.w = 158;
+    r.h = 28;
+    return r;
+}
+
 static void settings_draw(app_state_t *st, ui_rect_t c, u32 accent, i32 mx, i32 my)
 {
     char b[80];
@@ -993,7 +1012,53 @@ static void settings_draw(app_state_t *st, ui_rect_t c, u32 accent, i32 mx, i32 
     ui_text(c.x + 18, y + 52, "Panel          Dark, translucent", TH_TEXT_DIM, 1);
     ui_text(c.x + 18, y + 72, "Desktop icons  13 applications", TH_TEXT_DIM, 1);
 
-    y = c.y + 200;
+    y = c.y + SETTINGS_DISPLAY_Y;
+    ui_text(c.x + 18, y, "Display", TH_TEXT, 1);
+    ui_fill(c.x + 18, y + 22, c.w - 36, 1, TH_SEPARATOR);
+    {
+        int cur = gfx_current_mode_index();
+        int can_switch = gfx_backend() == 2;
+        for (int i = 0; i < gfx_mode_count(); i++) {
+            ui_rect_t r = res_button(c, i);
+            u32 mw, mh;
+            char label[24];
+            int hov = can_switch && ui_inside(mx, my, r.x, r.y, r.w, r.h);
+            gfx_mode_at(i, &mw, &mh);
+            p = label;
+            p = sdec(p, (i64)mw);
+            p = scat(p, "x");
+            p = sdec(p, (i64)mh);
+            *p = '\0';
+            if (!can_switch) {
+                ui_rrect(r.x, r.y, r.w, r.h, 5, TH_BUTTON_BG);
+                ui_rrect_border(r.x, r.y, r.w, r.h, 5, TH_BUTTON_BORDER, 140);
+                text_center(r.x, r.y + (r.h - 16) / 2, r.w, label,
+                            TH_TEXT_FAINT, 1);
+            } else {
+                draw_button(r.x, r.y, r.w, r.h, label, hov, i == cur, accent);
+            }
+            if (i == cur) {
+                ui_rrect_border(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 6,
+                                accent, 255);
+            }
+        }
+        if (can_switch) {
+            ui_text(c.x + 18, y + 104,
+                    st->res_error ? "Mode switch failed, previous mode kept"
+                                  : "Resolution (virtio-gpu, applies instantly)",
+                    st->res_error ? TH_ERROR : TH_TEXT_DIM, 1);
+        } else {
+            p = b;
+            p = scat(p, "Fixed by bootloader/firmware: ");
+            p = sdec(p, (i64)gfx_width());
+            p = scat(p, "x");
+            p = sdec(p, (i64)gfx_height());
+            *p = '\0';
+            ui_text(c.x + 18, y + 104, b, TH_TEXT_DIM, 1);
+        }
+    }
+
+    y = c.y + SETTINGS_SYSTEM_Y;
     ui_text(c.x + 18, y, "System", TH_TEXT, 1);
     ui_fill(c.x + 18, y + 22, c.w - 36, 1, TH_SEPARATOR);
     p = b;
@@ -2660,6 +2725,16 @@ int apps_mouse(int app, app_state_t *st, ui_rect_t c,
                 if (ui_inside(mx, my, s.x - 6, s.y - 6, s.w + 12, s.h + 12)) {
                     st->accent_idx = i;
                     return APP_EVENT_ACCENT;
+                }
+            }
+            if (gfx_backend() == 2) {
+                for (int i = 0; i < gfx_mode_count(); i++) {
+                    ui_rect_t r = res_button(c, i);
+                    if (ui_inside(mx, my, r.x, r.y, r.w, r.h)) {
+                        st->res_idx = i;
+                        st->res_error = 0;
+                        return APP_EVENT_RESOLUTION;
+                    }
                 }
             }
             {
