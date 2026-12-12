@@ -24,8 +24,36 @@ static int status_code(int st)
     return (st >> 8) & 0xff;
 }
 
+/* Reads the fd number stored in /cloexec-test, or -1 when absent. */
+static int cloexec_marker_fd(void)
+{
+    int m = uopen("/cloexec-test", O_RDONLY);
+    if (m < 0) return -1;
+    char buf[16];
+    i64 n = uread(m, buf, sizeof(buf) - 1);
+    uclose(m);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    int v = 0, any = 0;
+    for (i64 i = 0; i < n; i++) {
+        if (buf[i] < '0' || buf[i] > '9') break;
+        v = v * 10 + (buf[i] - '0');
+        any = 1;
+    }
+    return any ? v : -1;
+}
+
 void _start(void)
 {
+    /* A child that execve()d this image lands here with a marker file
+     * naming a close-on-exec fd: exit 7 when the kernel closed it. */
+    int mfd = cloexec_marker_fd();
+    if (mfd >= 0 && ugetpid() != 1) {
+        uunlink("/cloexec-test");
+        uexit(ufcntl(mfd, F_GETFD, 0) == -9 ? 7 : 8);
+    }
+    if (mfd >= 0) uunlink("/cloexec-test");   /* stale marker: ignore */
+
     uputs("PoternX process model\n");
 
     if (ugetpid() != 1) fail("root pid");
@@ -109,6 +137,85 @@ void _start(void)
     if (got != pid || status_code(st) != 99) fail("cow child");
     if (g_value != 5) fail("cow parent");
     uputs("fork: private address window\n");
+
+    /* Sockets survive fork: the child sees the same local port on the
+     * inherited fd, and closing its copy leaves the parent's usable. */
+    int sfd = usocket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 16) fail("socket create");
+    user_sockaddr_in_t sa;
+    u32 slen = sizeof(sa);
+    if (ugetsockname(sfd, &sa, &slen) != 0 || sa.sin_port == 0) {
+        fail("socket name");
+    }
+    u16 sport = sa.sin_port;            /* raw bytes: equality is enough */
+    pid = ufork();
+    if (pid < 0) fail("fork socket");
+    if (pid == 0) {
+        user_sockaddr_in_t csa;
+        u32 clen = sizeof(csa);
+        if (ugetsockname(sfd, &csa, &clen) != 0 || csa.sin_port != sport) {
+            uexit(9);
+        }
+        uclose(sfd);                    /* drops only the child's reference */
+        uexit(0);
+    }
+    got = uwait4(pid, &st);
+    if (got != pid || status_code(st) != 0) fail("socket inherit child");
+    slen = sizeof(sa);
+    if (ugetsockname(sfd, &sa, &slen) != 0 || sa.sin_port != sport) {
+        fail("socket survive child close");
+    }
+    uputs("fork: socket inherited\n");
+
+    /* dup() shares the same socket; closing the original keeps the dup. */
+    int dsfd = udup(sfd);
+    if (dsfd < 16 || dsfd == sfd) fail("dup socket");
+    uclose(sfd);
+    slen = sizeof(sa);
+    if (ugetsockname(dsfd, &sa, &slen) != 0 || sa.sin_port != sport) {
+        fail("dup socket survives");
+    }
+    uclose(dsfd);
+    uputs("dup: socket shared\n");
+
+    /* A failed execve leaves every descriptor untouched. */
+    pid = ufork();
+    if (pid < 0) fail("fork execfail");
+    if (pid == 0) {
+        int efd = uopen("/sysinfo.txt", O_RDONLY | O_CLOEXEC);
+        if (efd < 0) uexit(10);
+        if (uexecve("/nonexistent") >= 0) uexit(10);
+        if (ufcntl(efd, F_GETFD, 0) != FD_CLOEXEC) uexit(10);
+        uexit(0);
+    }
+    got = uwait4(pid, &st);
+    if (got != pid || status_code(st) != 0) fail("failed exec keeps fds");
+    uputs("exec: failed exec keeps fds\n");
+
+    /* execve("/proc") closes O_CLOEXEC descriptors: the re-exec'd image
+     * finds the marker, checks its fd and exits 7 (see _start). */
+    int xfd = uopen("/sysinfo.txt", O_RDONLY | O_CLOEXEC);
+    if (xfd < 0) fail("cloexec open");
+    int mfdw = uopen("/cloexec-test", O_CREAT | O_RDWR | O_TRUNC);
+    if (mfdw < 0) fail("cloexec marker open");
+    char nb[12], rev[12];
+    int nn = 0, rn = 0, v = xfd;
+    if (v == 0) rev[rn++] = '0';
+    while (v > 0) { rev[rn++] = (char)('0' + (v % 10)); v /= 10; }
+    while (rn > 0) nb[nn++] = rev[--rn];
+    if (uwrite(mfdw, nb, (u64)nn) != nn) fail("cloexec marker write");
+    uclose(mfdw);
+
+    pid = ufork();
+    if (pid < 0) fail("fork cloexec");
+    if (pid == 0) {
+        uexecve("/proc");
+        uexit(11);                      /* only on exec failure */
+    }
+    got = uwait4(pid, &st);
+    uclose(xfd);
+    if (got != pid || status_code(st) != 7) fail("cloexec closed on exec");
+    uputs("exec: cloexec closed on exec\n");
 
     uputs("process model ok\n");
     uexit(0);

@@ -55,6 +55,12 @@ typedef long long          i64;
 #define SYS_SET_TID_ADDRESS 218
 #define SYS_SET_ROBUST_LIST 273
 #define SYS_RSEQ       334
+#define SYS_READV      19
+#define SYS_WRITEV     20
+#define SYS_PREAD64    17
+#define SYS_PWRITE64   18
+#define SYS_FCNTL      72
+#define SYS_PIPE2      293
 
 #define O_RDONLY    0
 #define O_WRONLY    1
@@ -63,6 +69,16 @@ typedef long long          i64;
 #define O_TRUNC     0x200
 #define O_APPEND    0x400
 #define O_DIRECTORY 0x10000
+#define O_NONBLOCK  0x800
+#define O_CLOEXEC   0x80000
+
+#define F_DUPFD          0
+#define F_GETFD          1
+#define F_SETFD          2
+#define F_GETFL          3
+#define F_SETFL          4
+#define F_DUPFD_CLOEXEC  1030
+#define FD_CLOEXEC       1
 
 #define SEEK_SET 0
 #define SEEK_CUR 1
@@ -71,6 +87,8 @@ typedef long long          i64;
 #define AF_INET   2
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
+#define SOCK_NONBLOCK 0x800
+#define SOCK_CLOEXEC  0x80000
 
 #define SHUT_RD   0
 #define SHUT_WR   1
@@ -126,6 +144,11 @@ typedef struct {
     u16 ws_xpixel;
     u16 ws_ypixel;
 } user_winsize_t;
+
+typedef struct {
+    void *iov_base;
+    u64   iov_len;
+} user_iovec_t;
 
 typedef struct {
     u64 d_ino;
@@ -438,6 +461,36 @@ static inline i64 ugetpid(void)
 static inline i64 upipe(int fds[2])
 {
     return sys1(SYS_PIPE, (u64)fds);
+}
+
+static inline i64 upipe2(int fds[2], int flags)
+{
+    return sys2(SYS_PIPE2, (u64)fds, (u64)flags);
+}
+
+static inline i64 ufcntl(int fd, int cmd, u64 arg)
+{
+    return sys3(SYS_FCNTL, (u64)fd, (u64)cmd, arg);
+}
+
+static inline i64 ureadv(int fd, user_iovec_t *iov, u64 iovcnt)
+{
+    return sys3(SYS_READV, (u64)fd, (u64)iov, iovcnt);
+}
+
+static inline i64 uwritev(int fd, user_iovec_t *iov, u64 iovcnt)
+{
+    return sys3(SYS_WRITEV, (u64)fd, (u64)iov, iovcnt);
+}
+
+static inline i64 upread(int fd, void *buf, u64 count, i64 pos)
+{
+    return sys6(SYS_PREAD64, (u64)fd, (u64)buf, count, (u64)pos, 0, 0);
+}
+
+static inline i64 upwrite(int fd, const void *buf, u64 count, i64 pos)
+{
+    return sys6(SYS_PWRITE64, (u64)fd, (u64)buf, count, (u64)pos, 0, 0);
 }
 
 static inline i64 uexecve(const char *path)

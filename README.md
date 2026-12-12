@@ -35,7 +35,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 | VGA text fallback when neither is available | working |
 | VGA text + COM1 console, `kprintf` | working |
 | GDT + TSS, IDT, 32 exception stubs | working |
-| ELF64 userland (static Linux ABI) | working (`runelf hello/info/heap/writefile/cat/ls/stat/rm/dir/abi/proc`, 45+ syscalls) |
+| ELF64 userland (static Linux ABI) | working (`runelf hello/info/heap/writefile/cat/ls/stat/rm/dir/abi/proc`, 50+ syscalls) |
 | PIC remap, PIT 100 Hz, PS/2 keyboard | working |
 | Physical page allocator (bitmap) | working |
 | Kernel heap (`kmalloc`/`kfree`/`krealloc`) | working |
@@ -54,6 +54,12 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **ABI batch 3.** `mmap`, `munmap`, `mprotect`, `poll`, `select`, `dup`,
   `dup2`, uid/gid/ppid/tid stubs, `arch_prctl`, `set_tid_address`,
   `set_robust_list` and `rseq`.
+- **ABI batch 4 (main, after 1.3).** `fcntl` with `F_DUPFD`/`F_DUPFD_CLOEXEC`,
+  `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL`; close-on-exec descriptors
+  (`O_CLOEXEC`, `SOCK_CLOEXEC`) closed by a successful `execve`; `readv`,
+  `writev`, `pread64`, `pwrite64` and `pipe2`; sockets live in a shared pool
+  and are inherited across `fork` and shared by `dup`/`dup2`; `O_APPEND`
+  seeks to EOF on every write.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -66,7 +72,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   `savefs`, `loadfs` (undo) and dirty autosave are exercised across reboots.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 84 checks, 0 failures, and
+- **Verified offline.** `make test` reports 93 checks, 0 failures, and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -358,7 +364,9 @@ Implemented Linux syscall numbers: `read`, `write`, `open`, `close`,
 `rename`, `mkdir`, `rmdir`, `chdir`, `getcwd`, `access`, `fsync`,
 `getrandom`, `shutdown`, `getsockname`, `getpeername`, `ioctl`
 (`TIOCGWINSZ` on stdio, `ENOTTY` otherwise), `arch_prctl`, `set_tid_address`,
-`set_robust_list` and `rseq`.
+`set_robust_list`, `rseq`, `readv`, `writev`, `pread64`, `pwrite64`, `pipe2`
+and `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`,
+`F_SETFL`).
 The generated files in `tools/userland/fs` seed a small writable RAM fs.
 `runelf writefile` creates `/notes.txt`, `runelf cat` reads it back and
 `runelf ls` lists the root through `getdents64`. Files are capped at 1 KiB
@@ -376,7 +384,9 @@ allocators meet in the middle and reject collisions. `mmap` supports
 `MAP_FIXED` outside the arena return an error. `mprotect` validates its
 arguments, but inside the single 2 MiB huge page permissions stay advisory.
 `dup`/`dup2` share a refcounted open-file description, so duplicated
-descriptors share one file offset; sockets are not duplicated yet. `poll` and
+descriptors share one file offset; sockets share a reference-counted pool
+entry the same way (`dup`/`dup2` between the file range 0-7 and the socket
+range 16-19 is rejected). `poll` and
 `select` are non-destructive: the virtio-net software RX ring is inspected
 with a peek helper, timeouts wait in 10 ms PIT slices, and TCP/UDP sockets
 report readiness from their pending segments.
@@ -392,8 +402,16 @@ its `WEXITSTATUS`-encoded status. Pipes are 4 KiB in-kernel ring buffers:
 blocks only when a large write does not fit, EOF is reported once all writers
 close, and `EPIPE` once all readers close. Each process has its own file
 descriptor table, socket table, cwd, `brk`, `mmap` floor and TLS base, while
-the RAM filesystem and open-file descriptions stay shared. Sockets are not
-inherited across `fork`.
+the RAM filesystem and open-file descriptions stay shared. Sockets are
+inherited across `fork` through the shared pool: the child gets the same
+connection and its `close` only drops its reference. `execve` closes
+descriptors marked close-on-exec (`O_CLOEXEC` on `open`/`pipe2`,
+`SOCK_CLOEXEC` on `socket`, or `F_SETFD`/`F_DUPFD_CLOEXEC` via `fcntl`);
+a failed `execve` leaves the table untouched. `readv`/`writev` and
+`pread64`/`pwrite64` cover regular files (and stdio for the vector calls)
+only — pipes and sockets keep using `read`/`write`, because a blocked
+syscall restarts from its first byte and a multi-segment transfer must
+stay non-blocking to be restart-safe.
 
 The poll-only TCP client validates IP and TCP checksums, checks sequence
 numbers against the expected ACK before consuming payload, ACKs only the bytes

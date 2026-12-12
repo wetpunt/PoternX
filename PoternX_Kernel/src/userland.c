@@ -79,10 +79,18 @@
 #define SYS_SET_TID_ADDRESS 218
 #define SYS_SET_ROBUST_LIST 273
 #define SYS_RSEQ          334
+#define SYS_READV         19
+#define SYS_WRITEV        20
+#define SYS_PREAD64       17
+#define SYS_PWRITE64      18
+#define SYS_FCNTL         72
+#define SYS_PIPE2         293
 
 #define AF_INET           2
 #define SOCK_STREAM       1
 #define SOCK_DGRAM        2
+#define SOCK_NONBLOCK     0x800u
+#define SOCK_CLOEXEC      0x80000u
 #define USER_TCP_PORT_BASE 41000u
 #define USER_SOCKET_BASE  16
 #define USER_SOCKET_COUNT 4
@@ -133,12 +141,24 @@
 #define USERFS_FILE_CAP 1024
 
 #define O_ACCMODE   3u
+#define O_RDONLY    0u
 #define O_WRONLY    1u
 #define O_RDWR      2u
 #define O_CREAT     0x40u
 #define O_TRUNC     0x200u
 #define O_APPEND    0x400u
 #define O_DIRECTORY 0x10000u
+#define O_NONBLOCK  0x800u
+#define O_CLOEXEC   0x80000u
+
+/* fcntl() commands (ABI batch 4) */
+#define F_DUPFD          0
+#define F_GETFD          1
+#define F_SETFD          2
+#define F_GETFL          3
+#define F_SETFL          4
+#define F_DUPFD_CLOEXEC  1030
+#define FD_CLOEXEC       1
 
 #define SEEK_SET 0u
 #define SEEK_CUR 1u
@@ -196,6 +216,7 @@ typedef struct {
 typedef struct {
     int used;
     int ofd;                        /* index into g_user_open */
+    int cloexec;                    /* close on execve() */
 } user_file_t;
 
 typedef struct {
@@ -213,6 +234,18 @@ typedef struct {
 } user_pollfd_t;
 
 typedef struct {
+    u64 iov_base;
+    u64 iov_len;
+} user_iovec_t;
+
+/* Per-process socket descriptor: a pool index plus a cloexec flag. */
+typedef struct {
+    int used;
+    int sock;                       /* index into g_sock_pool, -1 = none */
+    int cloexec;
+} user_sockfd_t;
+
+typedef struct {
     u16 ws_row;
     u16 ws_col;
     u16 ws_xpixel;
@@ -221,6 +254,7 @@ typedef struct {
 
 typedef struct {
     int  used;
+    int  refs;                      /* descriptor slots sharing this socket */
     int  domain;
     int  type;
     u16  local_port;
@@ -261,7 +295,7 @@ typedef struct {
     u64 user_rflags;
     syscall_frame_t regs;
     user_file_t files[USERFS_MAX_FDS];
-    user_socket_t sockets[USER_SOCKET_COUNT];
+    user_sockfd_t sockets[USER_SOCKET_COUNT];
     char cwd[USERFS_NAME_MAX];
     u64 brk;
     u64 mmap_floor;
@@ -272,6 +306,11 @@ typedef struct {
 
 static user_open_t g_user_open[USERFS_MAX_OFDS];
 static user_pipe_t g_user_pipes[USER_PIPE_MAX];
+
+/* Sockets live in a shared pool (like open descriptions) so that fork,
+ * dup and dup2 can share one connection by reference count. */
+#define USER_SOCKET_POOL (PROC_MAX * USER_SOCKET_COUNT)
+static user_socket_t g_sock_pool[USER_SOCKET_POOL];
 static user_proc_t g_procs[PROC_MAX];
 static user_proc_t *g_current;
 static syscall_frame_t *g_active_frame;
@@ -326,12 +365,18 @@ static int user_ofd_alloc(void)
     return -1;
 }
 
-static int user_fd_alloc(void)
+static int user_fd_alloc_from(int min_fd)
 {
-    for (int fd = 3; fd < USERFS_MAX_FDS; fd++) {
+    if (min_fd < 3) min_fd = 3;
+    for (int fd = min_fd; fd < USERFS_MAX_FDS; fd++) {
         if (!g_user_files[fd].used) return fd;
     }
     return -1;
+}
+
+static int user_fd_alloc(void)
+{
+    return user_fd_alloc_from(3);
 }
 
 static void user_ofd_release(user_open_t *ofd)
@@ -371,6 +416,7 @@ static void user_fd_attach(int fd, int ofd_index)
 {
     g_user_files[fd].used = 1;
     g_user_files[fd].ofd = ofd_index;
+    g_user_files[fd].cloexec = 0;
     g_user_open[ofd_index].used = 1;
     g_user_open[ofd_index].refs = 1;
 }
@@ -1137,8 +1183,9 @@ static i64 sys_open(u64 path_addr, u64 flags)
         g_user_open[oi].kind = USER_OFD_FILE;
         g_user_open[oi].file = (slot == -2) ? 0 : slot;
         g_user_open[oi].offset = 0;
-        g_user_open[oi].flags = flags | O_DIRECTORY;
+        g_user_open[oi].flags = (flags & ~(u64)O_CLOEXEC) | O_DIRECTORY;
         user_fd_attach(fd, oi);
+        g_user_files[fd].cloexec = (flags & O_CLOEXEC) != 0;
         return fd;
     }
     if (flags & O_DIRECTORY) return -20;
@@ -1168,8 +1215,9 @@ static i64 sys_open(u64 path_addr, u64 flags)
     g_user_open[oi].kind = USER_OFD_FILE;
     g_user_open[oi].file = slot;
     g_user_open[oi].offset = (flags & O_APPEND) ? g_userfs[slot - 1].size : 0;
-    g_user_open[oi].flags = flags;
+    g_user_open[oi].flags = flags & ~(u64)O_CLOEXEC;
     user_fd_attach(fd, oi);
+    g_user_files[fd].cloexec = (flags & O_CLOEXEC) != 0;
     return fd;
 }
 
@@ -1237,12 +1285,52 @@ static i64 sys_mprotect(u64 addr, u64 len, u64 prot)
 }
 
 
-static user_socket_t *user_socket_get(u64 fd)
+static user_sockfd_t *user_socket_slot(u64 fd)
 {
+    if (!g_current) return 0;
     if (fd < USER_SOCKET_BASE ||
         fd >= USER_SOCKET_BASE + USER_SOCKET_COUNT) return 0;
-    user_socket_t *s = &g_user_sockets[fd - USER_SOCKET_BASE];
+    user_sockfd_t *slot = &g_current->sockets[fd - USER_SOCKET_BASE];
+    return slot->used ? slot : 0;
+}
+
+static user_socket_t *user_socket_get(u64 fd)
+{
+    user_sockfd_t *slot = user_socket_slot(fd);
+    if (!slot || slot->sock < 0 || slot->sock >= USER_SOCKET_POOL) return 0;
+    user_socket_t *s = &g_sock_pool[slot->sock];
     return s->used ? s : 0;
+}
+
+static void user_socket_pool_release(int idx)
+{
+    if (idx < 0 || idx >= USER_SOCKET_POOL) return;
+    user_socket_t *s = &g_sock_pool[idx];
+    if (!s->used || s->refs <= 0) return;
+    s->refs--;
+    if (s->refs > 0) return;
+    if (s->type == SOCK_STREAM) net_tcp_close(&s->tcp);
+    memset(s, 0, sizeof(*s));
+}
+
+static void user_socket_close_slot(int i)
+{
+    user_sockfd_t *slot = &g_current->sockets[i];
+    if (!slot->used) return;
+    user_socket_pool_release(slot->sock);
+    memset(slot, 0, sizeof(*slot));
+    slot->sock = -1;
+}
+
+/* Lowest free socket slot whose fd is at or above min_fd, or -1. */
+static int user_socket_slot_alloc(int min_fd)
+{
+    int first = min_fd < USER_SOCKET_BASE ? 0 : min_fd - USER_SOCKET_BASE;
+    if (first >= USER_SOCKET_COUNT) return -1;
+    for (int i = first; i < USER_SOCKET_COUNT; i++) {
+        if (!g_current->sockets[i].used) return i;
+    }
+    return -1;
 }
 
 static int user_parse_sockaddr(u64 addr, u64 addrlen, u8 ip[4], u16 *port)
@@ -1258,20 +1346,37 @@ static int user_parse_sockaddr(u64 addr, u64 addrlen, u8 ip[4], u16 *port)
 
 static i64 sys_socket(u64 domain, u64 type, u64 protocol)
 {
+    int cloexec = (type & SOCK_CLOEXEC) != 0;
+    int stype = (int)(type & ~(u64)(SOCK_CLOEXEC | SOCK_NONBLOCK));
     if (domain != AF_INET ||
-        (type != SOCK_DGRAM && type != SOCK_STREAM) || protocol != 0) return -22;
-    for (u32 i = 0; i < USER_SOCKET_COUNT; i++) {
-        if (g_user_sockets[i].used) continue;
-        memset(&g_user_sockets[i], 0, sizeof(g_user_sockets[i]));
-        g_user_sockets[i].used = 1;
-        g_user_sockets[i].domain = AF_INET;
-        g_user_sockets[i].type = (int)type;
-        g_user_sockets[i].local_port = type == SOCK_STREAM
-            ? (u16)(USER_TCP_PORT_BASE + i)
-            : (u16)(49152u + i * 11u);
-        return (i64)(USER_SOCKET_BASE + i);
+        (stype != SOCK_DGRAM && stype != SOCK_STREAM) || protocol != 0) {
+        return -22;                     /* -EINVAL */
     }
-    return -24;                         /* -EMFILE */
+
+    int slot_i = user_socket_slot_alloc(USER_SOCKET_BASE);
+    if (slot_i < 0) return -24;         /* -EMFILE */
+    int pi = -1;
+    for (int i = 0; i < USER_SOCKET_POOL; i++) {
+        if (!g_sock_pool[i].used) { pi = i; break; }
+    }
+    if (pi < 0) return -23;             /* -ENFILE */
+
+    user_socket_t *s = &g_sock_pool[pi];
+    memset(s, 0, sizeof(*s));
+    s->used = 1;
+    s->refs = 1;
+    s->domain = AF_INET;
+    s->type = stype;
+    s->local_port = stype == SOCK_STREAM
+        ? (u16)(USER_TCP_PORT_BASE + pi)
+        : (u16)(49152u + pi * 11u);
+
+    user_sockfd_t *slot = &g_current->sockets[slot_i];
+    memset(slot, 0, sizeof(*slot));
+    slot->used = 1;
+    slot->sock = pi;
+    slot->cloexec = cloexec;
+    return (i64)(USER_SOCKET_BASE + slot_i);
 }
 
 static i64 sys_connect(u64 fd, u64 addr, u64 addrlen)
@@ -1452,7 +1557,7 @@ static i64 user_pipe_write(user_pipe_t *pipe, u64 buf, u64 count)
     return (i64)n;
 }
 
-static i64 sys_pipe(u64 fds_addr)
+static i64 sys_pipe_impl(u64 fds_addr, int cloexec)
 {
     if (!user_range_ok(fds_addr, sizeof(int) * 2)) return -14;
 
@@ -1495,10 +1600,68 @@ static i64 sys_pipe(u64 fds_addr)
     g_user_open[ofdw].pipe = pi;
     g_user_files[rfd].ofd = ofdr;
     g_user_files[wfd].ofd = ofdw;
+    g_user_files[rfd].cloexec = cloexec;
+    g_user_files[wfd].cloexec = cloexec;
 
     int out[2] = { rfd, wfd };
     memcpy((void *)(uintptr_t)fds_addr, out, sizeof(out));
     return 0;
+}
+
+static i64 sys_pipe(u64 fds_addr)
+{
+    return sys_pipe_impl(fds_addr, 0);
+}
+
+static i64 sys_pipe2(u64 fds_addr, u64 flags)
+{
+    if (flags & ~(u64)(O_CLOEXEC | O_NONBLOCK)) return -22; /* -EINVAL */
+    /* O_NONBLOCK is accepted but pipes stay blocking in this model. */
+    return sys_pipe_impl(fds_addr, (flags & O_CLOEXEC) != 0);
+}
+
+/* Regular-file read at the description offset; advances it. */
+static i64 user_file_read(user_open_t *file, u64 buf, u64 count)
+{
+    if (file->file == 0) return -21;                /* -EISDIR */
+    if (count == 0) return 0;
+    if (!user_range_ok(buf, count)) return -14;     /* -EFAULT */
+
+    userfs_slot_t *slot = &g_userfs[file->file - 1];
+    u64 remaining = slot->size > file->offset ? slot->size - file->offset : 0;
+    u64 n = count < remaining ? count : remaining;
+    if (n != 0) {
+        memcpy((void *)(uintptr_t)buf, slot->data + file->offset, (size_t)n);
+        file->offset += n;
+    }
+    return (i64)n;
+}
+
+/* Regular-file write at the description offset; O_APPEND seeks to EOF. */
+static i64 user_file_write(user_open_t *file, u64 buf, u64 count)
+{
+    if (file->file == 0) return -21;                /* -EISDIR */
+    if ((file->flags & O_ACCMODE) == 0) return -13; /* -EBADF/EACCES */
+    if (count == 0) return 0;
+    if (!user_range_ok(buf, count)) return -14;     /* -EFAULT */
+
+    userfs_slot_t *slot = &g_userfs[file->file - 1];
+    if (file->flags & O_APPEND) file->offset = slot->size;
+    if (file->offset > USERFS_FILE_CAP) return -22; /* -EINVAL */
+    u64 room = USERFS_FILE_CAP - file->offset;
+    u64 n = count < room ? count : room;
+    if (n == 0) return -28;                         /* -ENOSPC */
+    if (file->offset > slot->size) {
+        u64 gap = file->offset - slot->size;
+        memset(slot->data + slot->size, 0, (size_t)gap);
+    }
+    memcpy(slot->data + file->offset, (const void *)(uintptr_t)buf, (size_t)n);
+    if (file->offset + n > slot->size) {
+        slot->size = (u32)(file->offset + n);
+    }
+    file->offset += n;
+    userfs_mark_dirty();
+    return (i64)n;
 }
 
 static i64 sys_read(u64 fd, u64 buf, u64 count)
@@ -1526,24 +1689,7 @@ static i64 sys_read(u64 fd, u64 buf, u64 count)
     if (file->kind == USER_OFD_PIPE_W) {
         return -9;
     }
-    if (file->file == 0) {
-        return -21;                     /* -EISDIR */
-    }
-    if (count == 0) {
-        return 0;
-    }
-    if (!user_range_ok(buf, count)) {
-        return -14;                     /* -EFAULT */
-    }
-
-    userfs_slot_t *slot = &g_userfs[file->file - 1];
-    u64 remaining = slot->size > file->offset ? slot->size - file->offset : 0;
-    u64 n = count < remaining ? count : remaining;
-    if (n != 0) {
-        memcpy((void *)(uintptr_t)buf, slot->data + file->offset, (size_t)n);
-        file->offset += n;
-    }
-    return (i64)n;
+    return user_file_read(file, buf, count);
 }
 
 static i64 sys_write(u64 fd, u64 buf, u64 count)
@@ -1575,39 +1721,7 @@ static i64 sys_write(u64 fd, u64 buf, u64 count)
     if (file->kind == USER_OFD_PIPE_R) {
         return -9;
     }
-    if (file->file == 0) {
-        return -21;                     /* -EISDIR */
-    }
-    if ((file->flags & O_ACCMODE) == 0) {
-        return -13;                     /* -EBADF/EACCES */
-    }
-    if (count == 0) {
-        return 0;
-    }
-    if (!user_range_ok(buf, count)) {
-        return -14;                     /* -EFAULT */
-    }
-    if (file->offset > USERFS_FILE_CAP) {
-        return -22;                     /* -EINVAL */
-    }
-
-    userfs_slot_t *slot = &g_userfs[file->file - 1];
-    u64 room = USERFS_FILE_CAP - file->offset;
-    u64 n = count < room ? count : room;
-    if (n == 0) {
-        return -28;                     /* -ENOSPC */
-    }
-    if (file->offset > slot->size) {
-        u64 gap = file->offset - slot->size;
-        memset(slot->data + slot->size, 0, (size_t)gap);
-    }
-    memcpy(slot->data + file->offset, (const void *)(uintptr_t)buf, (size_t)n);
-    if (file->offset + n > slot->size) {
-        slot->size = (u32)(file->offset + n);
-    }
-    file->offset += n;
-    userfs_mark_dirty();
-    return (i64)n;
+    return user_file_write(file, buf, count);
 }
 
 static i64 sys_lseek(u64 fd, i64 offset, u64 whence)
@@ -1697,10 +1811,8 @@ static i64 sys_getdents64(u64 fd, u64 buf, u64 count)
 
 static i64 sys_close(u64 fd)
 {
-    user_socket_t *s = user_socket_get(fd);
-    if (s) {
-        if (s->type == SOCK_STREAM) net_tcp_close(&s->tcp);
-        memset(s, 0, sizeof(*s));
+    if (user_socket_slot(fd)) {
+        user_socket_close_slot((int)fd - USER_SOCKET_BASE);
         return 0;
     }
     if (fd >= USERFS_MAX_FDS) {
@@ -1714,6 +1826,254 @@ static i64 sys_close(u64 fd)
     }
     user_fd_release((int)fd);
     return 0;
+}
+
+/* ---------------------------------------------------------------- */
+/* readv/writev, pread64/pwrite64, fcntl (ABI batch 4).              */
+/* Bulk and positioned I/O cover regular files and stdio only: pipes */
+/* block, and a blocked syscall restarts from its first byte, so a   */
+/* multi-segment transfer must stay non-blocking to be restart-safe. */
+/* ---------------------------------------------------------------- */
+
+#define USER_IOV_MAX 64
+
+/* Copy and pre-validate the iovec array; returns the count or -errno. */
+static i64 user_iov_copy(u64 iov_addr, u64 iovcnt, user_iovec_t *iov)
+{
+    if (iovcnt == 0) return 0;
+    if (iovcnt > USER_IOV_MAX) return -22;          /* -EINVAL */
+    if (!user_range_ok(iov_addr, iovcnt * sizeof(user_iovec_t))) return -14;
+    memcpy(iov, (const void *)(uintptr_t)iov_addr,
+           (size_t)(iovcnt * sizeof(user_iovec_t)));
+    for (u64 i = 0; i < iovcnt; i++) {
+        if (iov[i].iov_len &&
+            !user_range_ok(iov[i].iov_base, iov[i].iov_len)) {
+            return -14;                             /* -EFAULT before any I/O */
+        }
+    }
+    return (i64)iovcnt;
+}
+
+static i64 user_writev_console(user_iovec_t *iov, i64 cnt)
+{
+    u64 total = 0;
+    for (i64 i = 0; i < cnt; i++) {
+        if (iov[i].iov_len == 0) continue;
+        i64 n = user_console_write(iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) return total ? (i64)total : n;
+        total += (u64)n;
+    }
+    return (i64)total;
+}
+
+static i64 sys_readv(u64 fd, u64 iov_addr, u64 iovcnt)
+{
+    user_iovec_t iov[USER_IOV_MAX];
+    i64 cnt = user_iov_copy(iov_addr, iovcnt, iov);
+    if (cnt < 0) return cnt;
+    if (cnt == 0) return 0;
+    if (user_socket_get(fd)) return -22;            /* sockets use recvmsg */
+
+    if (fd == 0 && !g_user_files[0].used) return 0; /* default stdin: EOF */
+    if (fd >= USERFS_MAX_FDS) return -9;
+    user_open_t *file = user_ofd_get((int)fd);
+    if (!file) return -9;
+    if (file->kind == USER_OFD_STDIO) return file->stdio == 0 ? 0 : -9;
+    if (file->kind != USER_OFD_FILE) return -22;    /* pipes: use read() */
+    if (file->file == 0) return -21;                /* -EISDIR */
+
+    u64 total = 0;
+    for (i64 i = 0; i < cnt; i++) {
+        if (iov[i].iov_len == 0) continue;
+        i64 n = user_file_read(file, iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) return total ? (i64)total : n;
+        total += (u64)n;
+        if ((u64)n < iov[i].iov_len) break;         /* EOF */
+    }
+    return (i64)total;
+}
+
+static i64 sys_writev(u64 fd, u64 iov_addr, u64 iovcnt)
+{
+    user_iovec_t iov[USER_IOV_MAX];
+    i64 cnt = user_iov_copy(iov_addr, iovcnt, iov);
+    if (cnt < 0) return cnt;
+    if (cnt == 0) return 0;
+    if (user_socket_get(fd)) return -22;            /* sockets use sendmsg */
+
+    if ((fd == 1 || fd == 2) && !g_user_files[fd].used) {
+        return user_writev_console(iov, cnt);
+    }
+    if (fd >= USERFS_MAX_FDS) return -9;
+    user_open_t *file = user_ofd_get((int)fd);
+    if (!file) return -9;
+    if (file->kind == USER_OFD_STDIO) {
+        if (file->stdio == 1 || file->stdio == 2) {
+            return user_writev_console(iov, cnt);
+        }
+        return -9;
+    }
+    if (file->kind != USER_OFD_FILE) return -22;    /* pipes: use write() */
+    if (file->file == 0) return -21;                /* -EISDIR */
+
+    u64 total = 0;
+    for (i64 i = 0; i < cnt; i++) {
+        if (iov[i].iov_len == 0) continue;
+        i64 n = user_file_write(file, iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) return total ? (i64)total : n;
+        total += (u64)n;
+        if ((u64)n < iov[i].iov_len) break;         /* short write (ENOSPC) */
+    }
+    return (i64)total;
+}
+
+static i64 sys_pread64(u64 fd, u64 buf, u64 count, i64 pos)
+{
+    if (user_socket_slot(fd)) return -29;           /* -ESPIPE */
+    if (fd >= USERFS_MAX_FDS) return -9;
+    user_open_t *file = user_ofd_get((int)fd);
+    if (!file) return -9;
+    if (file->kind != USER_OFD_FILE) return -29;    /* -ESPIPE */
+    if (file->file == 0) return -21;                /* -EISDIR */
+    if (pos < 0) return -22;                        /* -EINVAL */
+    if (count == 0) return 0;
+    if (!user_range_ok(buf, count)) return -14;
+    if ((u64)pos > USERFS_FILE_CAP) return 0;       /* beyond EOF */
+
+    u64 saved = file->offset;
+    file->offset = (u64)pos;
+    i64 n = user_file_read(file, buf, count);
+    file->offset = saved;
+    return n;
+}
+
+static i64 sys_pwrite64(u64 fd, u64 buf, u64 count, i64 pos)
+{
+    if (user_socket_slot(fd)) return -29;           /* -ESPIPE */
+    if (fd >= USERFS_MAX_FDS) return -9;
+    user_open_t *file = user_ofd_get((int)fd);
+    if (!file) return -9;
+    if (file->kind != USER_OFD_FILE) return -29;    /* -ESPIPE */
+    if (file->file == 0) return -21;                /* -EISDIR */
+    if (pos < 0) return -22;                        /* -EINVAL */
+    if (count == 0) return 0;
+    if (!user_range_ok(buf, count)) return -14;
+    if ((u64)pos > USERFS_FILE_CAP) return -28;     /* -ENOSPC */
+
+    u64 saved = file->offset;
+    file->offset = (u64)pos;
+    i64 n = user_file_write(file, buf, count);      /* O_APPEND seeks to EOF */
+    file->offset = saved;
+    return n;
+}
+
+static i64 sys_fcntl(u64 fd, u64 cmd, u64 arg)
+{
+    int is_sock = (fd >= USER_SOCKET_BASE &&
+                   fd < USER_SOCKET_BASE + USER_SOCKET_COUNT);
+    int is_file = fd < USERFS_MAX_FDS;
+
+    switch (cmd) {
+    case F_DUPFD:
+    case F_DUPFD_CLOEXEC: {
+        int cloexec = (cmd == F_DUPFD_CLOEXEC);
+        if (is_sock) {
+            user_sockfd_t *src = user_socket_slot(fd);
+            if (!src) return -9;
+            int want = (int)arg;
+            int si = user_socket_slot_alloc(
+                want < USER_SOCKET_BASE ? USER_SOCKET_BASE : want);
+            if (si < 0) return -24;                 /* -EMFILE */
+            user_sockfd_t *dst = &g_current->sockets[si];
+            int pool_idx = src->sock;
+            memset(dst, 0, sizeof(*dst));
+            dst->used = 1;
+            dst->sock = pool_idx;
+            dst->cloexec = cloexec;
+            g_sock_pool[pool_idx].refs++;
+            return (i64)(USER_SOCKET_BASE + si);
+        }
+        if (!is_file) return -9;
+        int min_fd = (int)arg;
+        if (fd < 3 && !g_user_files[fd].used) {
+            int nf = user_fd_alloc_from(min_fd);
+            if (nf < 0) return -24;
+            int oi = user_ofd_alloc();
+            if (oi < 0) return -24;
+            memset(&g_user_open[oi], 0, sizeof(g_user_open[oi]));
+            g_user_open[oi].kind = USER_OFD_STDIO;
+            g_user_open[oi].stdio = (int)fd;
+            user_fd_attach(nf, oi);
+            g_user_files[nf].cloexec = cloexec;
+            return nf;
+        }
+        user_open_t *src = user_ofd_get((int)fd);
+        if (!src) return -9;
+        int nf = user_fd_alloc_from(min_fd);
+        if (nf < 0) return -24;
+        int oi = g_user_files[fd].ofd;
+        g_user_open[oi].refs++;
+        g_user_files[nf].used = 1;
+        g_user_files[nf].ofd = oi;
+        g_user_files[nf].cloexec = cloexec;
+        return nf;
+    }
+    case F_GETFD:
+        if (is_sock) {
+            user_sockfd_t *s = user_socket_slot(fd);
+            if (!s) return -9;
+            return s->cloexec ? FD_CLOEXEC : 0;
+        }
+        if (!is_file) return -9;
+        if (fd < 3 && !g_user_files[fd].used) return 0;
+        if (!g_user_files[fd].used) return -9;
+        return g_user_files[fd].cloexec ? FD_CLOEXEC : 0;
+    case F_SETFD:
+        if (is_sock) {
+            user_sockfd_t *s = user_socket_slot(fd);
+            if (!s) return -9;
+            s->cloexec = (arg & FD_CLOEXEC) != 0;
+            return 0;
+        }
+        if (!is_file) return -9;
+        if (fd < 3 && !g_user_files[fd].used) return 0;
+        if (!g_user_files[fd].used) return -9;
+        g_user_files[fd].cloexec = (arg & FD_CLOEXEC) != 0;
+        return 0;
+    case F_GETFL: {
+        if (is_sock) {
+            if (!user_socket_slot(fd)) return -9;
+            return O_RDWR;
+        }
+        if (!is_file) return -9;
+        if (fd < 3 && !g_user_files[fd].used) {
+            return fd == 0 ? O_RDONLY : O_WRONLY;
+        }
+        user_open_t *o = user_ofd_get((int)fd);
+        if (!o) return -9;
+        if (o->kind == USER_OFD_STDIO) return o->stdio == 0 ? O_RDONLY : O_WRONLY;
+        if (o->kind == USER_OFD_PIPE_R) return O_RDONLY;
+        if (o->kind == USER_OFD_PIPE_W) return O_WRONLY;
+        return (i64)(o->flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECTORY));
+    }
+    case F_SETFL: {
+        if (is_sock) {
+            if (!user_socket_slot(fd)) return -9;
+            return 0;                               /* accepted, not honored */
+        }
+        if (!is_file) return -9;
+        if (fd < 3 && !g_user_files[fd].used) return 0;
+        user_open_t *o = user_ofd_get((int)fd);
+        if (!o) return -9;
+        if (o->kind == USER_OFD_FILE) {
+            o->flags = (o->flags & ~(u64)(O_APPEND | O_NONBLOCK)) |
+                       (arg & (O_APPEND | O_NONBLOCK));
+        }
+        return 0;
+    }
+    default:
+        return -22;                                 /* -EINVAL */
+    }
 }
 
 typedef struct {
@@ -1935,6 +2295,21 @@ static i64 sys_ioctl(u64 fd, u64 req, u64 arg)
 
 static i64 sys_dup(u64 oldfd)
 {
+    if (oldfd >= USER_SOCKET_BASE &&
+        oldfd < USER_SOCKET_BASE + USER_SOCKET_COUNT) {
+        user_sockfd_t *src = user_socket_slot(oldfd);
+        if (!src) return -9;
+        int si = user_socket_slot_alloc(USER_SOCKET_BASE);
+        if (si < 0) return -24;
+        user_sockfd_t *dst = &g_current->sockets[si];
+        int pool_idx = src->sock;
+        memset(dst, 0, sizeof(*dst));
+        dst->used = 1;
+        dst->sock = pool_idx;
+        dst->cloexec = 0;
+        g_sock_pool[pool_idx].refs++;
+        return (i64)(USER_SOCKET_BASE + si);
+    }
     if (oldfd >= USERFS_MAX_FDS) return -9;
     int nfd = user_fd_alloc();
     if (nfd < 0) return -24;
@@ -1954,16 +2329,41 @@ static i64 sys_dup(u64 oldfd)
     src->refs++;
     g_user_files[nfd].used = 1;
     g_user_files[nfd].ofd = g_user_files[oldfd].ofd;
+    g_user_files[nfd].cloexec = 0;
     return nfd;
 }
 
 static i64 sys_dup2(u64 oldfd, u64 newfd)
 {
-    if (oldfd >= USERFS_MAX_FDS || newfd >= USERFS_MAX_FDS) return -9;
+    int old_sock = (oldfd >= USER_SOCKET_BASE &&
+                    oldfd < USER_SOCKET_BASE + USER_SOCKET_COUNT);
+    int new_sock = (newfd >= USER_SOCKET_BASE &&
+                    newfd < USER_SOCKET_BASE + USER_SOCKET_COUNT);
+
     if (oldfd == newfd) {
+        if (old_sock) return user_socket_slot(oldfd) ? (i64)newfd : -9;
+        if (oldfd >= USERFS_MAX_FDS) return -9;
         if (oldfd < 3 && !g_user_files[oldfd].used) return (i64)newfd;
         return user_ofd_get((int)oldfd) ? (i64)newfd : -9;
     }
+
+    if (old_sock) {
+        if (!new_sock) return -22;      /* cross-class dup unsupported */
+        user_sockfd_t *src = user_socket_slot(oldfd);
+        if (!src) return -9;
+        int si = (int)newfd - USER_SOCKET_BASE;
+        int pool_idx = src->sock;
+        user_socket_close_slot(si);     /* no-op when the slot is free */
+        user_sockfd_t *dst = &g_current->sockets[si];
+        memset(dst, 0, sizeof(*dst));
+        dst->used = 1;
+        dst->sock = pool_idx;
+        dst->cloexec = 0;
+        g_sock_pool[pool_idx].refs++;
+        return (i64)newfd;
+    }
+    if (new_sock) return -22;           /* file -> socket slot unsupported */
+    if (oldfd >= USERFS_MAX_FDS || newfd >= USERFS_MAX_FDS) return -9;
 
     int src_stdio = -1;
     int src_ofd = -1;
@@ -1988,6 +2388,7 @@ static i64 sys_dup2(u64 oldfd, u64 newfd)
         g_user_open[src_ofd].refs++;
         g_user_files[newfd].used = 1;
         g_user_files[newfd].ofd = src_ofd;
+        g_user_files[newfd].cloexec = 0;
     }
     return (i64)newfd;
 }
@@ -2307,10 +2708,9 @@ static void proc_close_all(user_proc_t *p)
     }
     for (int i = 0; i < USER_SOCKET_COUNT; i++) {
         if (p->sockets[i].used) {
-            if (p->sockets[i].type == SOCK_STREAM) {
-                net_tcp_close(&p->sockets[i].tcp);
-            }
+            user_socket_pool_release(p->sockets[i].sock);
             memset(&p->sockets[i], 0, sizeof(p->sockets[i]));
+            p->sockets[i].sock = -1;
         }
     }
     memset(p->files, 0, sizeof(p->files));
@@ -2397,7 +2797,15 @@ static i64 sys_fork(void)
             g_user_open[oi].refs++;
         }
     }
-    /* Sockets are not inherited by this minimal process model. */
+    /* Sockets are inherited like files: same pool entry, one more ref. */
+    for (int i = 0; i < USER_SOCKET_COUNT; i++) {
+        if (!parent->sockets[i].used) continue;
+        child->sockets[i] = parent->sockets[i];
+        int pi = child->sockets[i].sock;
+        if (pi >= 0 && pi < USER_SOCKET_POOL && g_sock_pool[pi].used) {
+            g_sock_pool[pi].refs++;
+        }
+    }
 
     child->state = PROC_READY;
     return child->pid;
@@ -2420,6 +2828,7 @@ static const struct {
     { "http",      uhttp_elf,     UHTTP_ELF_SIZE },
     { "writefile", writefile_elf, WRITEFILE_ELF_SIZE },
     { "abi",       abi_elf,       ABI_ELF_SIZE },
+    { "proc",      proc_elf,      PROC_ELF_SIZE },
 };
 
 static i64 sys_execve(u64 path_addr)
@@ -2450,6 +2859,18 @@ static i64 sys_execve(u64 path_addr)
     memset((void *)(uintptr_t)USER_LOAD_BASE, 0, USER_WINDOW_SIZE);
     u64 entry = 0;
     if (load_elf(elf, elf_size, &entry) < 0) return -8;   /* -ENOEXEC */
+
+    /* Close close-on-exec descriptors, like Linux execve(). */
+    for (int fd = 0; fd < USERFS_MAX_FDS; fd++) {
+        if (g_user_files[fd].used && g_user_files[fd].cloexec) {
+            user_fd_release(fd);
+        }
+    }
+    for (int i = 0; i < USER_SOCKET_COUNT; i++) {
+        if (g_current->sockets[i].used && g_current->sockets[i].cloexec) {
+            user_socket_close_slot(i);
+        }
+    }
 
     g_current->brk = USER_BRK_BASE;
     g_current->mmap_floor = USER_BRK_LIMIT;
@@ -2545,6 +2966,18 @@ i64 syscall_dispatch(syscall_frame_t *f)
         return sys_dup2(f->rdi, f->rsi);
     case SYS_PIPE:
         return sys_pipe(f->rdi);
+    case SYS_PIPE2:
+        return sys_pipe2(f->rdi, f->rsi);
+    case SYS_READV:
+        return sys_readv(f->rdi, f->rsi, f->rdx);
+    case SYS_WRITEV:
+        return sys_writev(f->rdi, f->rsi, f->rdx);
+    case SYS_PREAD64:
+        return sys_pread64(f->rdi, f->rsi, f->rdx, (i64)f->r10);
+    case SYS_PWRITE64:
+        return sys_pwrite64(f->rdi, f->rsi, f->rdx, (i64)f->r10);
+    case SYS_FCNTL:
+        return sys_fcntl(f->rdi, f->rsi, f->rdx);
     case SYS_FORK:
         return sys_fork();
     case SYS_EXECVE:

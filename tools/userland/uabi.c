@@ -1,4 +1,4 @@
-/* Static Linux-ABI program: exercises the batch-3 syscall surface. */
+/* Static Linux-ABI program: exercises the batch-3/4 syscall surface. */
 #include "ulib.h"
 
 static void puthex(u64 value)
@@ -17,7 +17,7 @@ static void puthex(u64 value)
 
 static void fail(const char *what)
 {
-    uputs("abi3 fail: ");
+    uputs("abi4 fail: ");
     uputs(what);
     uputs("\n");
     uexit(1);
@@ -34,7 +34,7 @@ static int bytes_are(const u8 *p, const char *want, u64 n)
 
 void _start(void)
 {
-    uputs("PoternX ABI batch 3\n");
+    uputs("PoternX ABI batch 4\n");
 
     u8 *p1 = (u8 *)ummap(0, 4096, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -131,7 +131,69 @@ void _start(void)
     uclose(fd);
     uputs("select: ready\n");
 
-    uputs("abi3 ok\n");
+    /* --- ABI batch 4: fcntl/cloexec, readv/writev, pread/pwrite --- */
+    fd = uopen("/abi4.txt", O_CREAT | O_RDWR | O_TRUNC);
+    if (fd < 0) fail("abi4 open");
+    if (ufcntl(fd, F_GETFD, 0) != 0) fail("fcntl getfd");
+    if (ufcntl(fd, F_SETFD, FD_CLOEXEC) != 0 ||
+        ufcntl(fd, F_GETFD, 0) != FD_CLOEXEC) fail("fcntl setfd");
+    if (ufcntl(fd, F_SETFD, 0) != 0 ||
+        ufcntl(fd, F_GETFD, 0) != 0) fail("fcntl unsetfd");
+    if ((ufcntl(fd, F_GETFL, 0) & 3) != O_RDWR) fail("fcntl getfl");
+    int hi = (int)ufcntl(fd, F_DUPFD, 5);
+    if (hi < 5) fail("fcntl dupfd");
+    int hi2 = (int)ufcntl(fd, F_DUPFD_CLOEXEC, 6);
+    if (hi2 < 6 || ufcntl(hi2, F_GETFD, 0) != FD_CLOEXEC) {
+        fail("fcntl dupfd cloexec");
+    }
+    uputs("fcntl: ok\n");
+
+    int cfd = uopen("/abi4.txt", O_RDONLY | O_CLOEXEC);
+    if (cfd < 0 || ufcntl(cfd, F_GETFD, 0) != FD_CLOEXEC) fail("open cloexec");
+    uclose(cfd);
+    uputs("fcntl: O_CLOEXEC ok\n");
+
+    user_iovec_t wv[2];
+    wv[0].iov_base = (void *)"ab";
+    wv[0].iov_len = 2;
+    wv[1].iov_base = (void *)"cde";
+    wv[1].iov_len = 3;
+    if (uwritev(fd, wv, 2) != 5) fail("writev");
+    if (ulseek(fd, 0, SEEK_SET) != 0) fail("abi4 lseek");
+
+    char b1[4], b2[4];
+    user_iovec_t rv[2];
+    rv[0].iov_base = b1;
+    rv[0].iov_len = 2;
+    rv[1].iov_base = b2;
+    rv[1].iov_len = 3;
+    if (ureadv(fd, rv, 2) != 5) fail("readv");
+    if (!bytes_are((const u8 *)b1, "ab", 2) ||
+        !bytes_are((const u8 *)b2, "cde", 3)) fail("readv data");
+    uputs("readv/writev: ok\n");
+
+    /* pread/pwrite work at an absolute offset and keep the fd offset. */
+    if (upwrite(fd, "XY", 2, 1) != 2) fail("pwrite");
+    char pb[8];
+    if (upread(fd, pb, 5, 0) != 5 ||
+        !bytes_are((const u8 *)pb, "aXYde", 5)) fail("pread");
+    if (ulseek(fd, 0, SEEK_CUR) != 5) fail("pread offset kept");
+    uputs("pread/pwrite: ok\n");
+
+    /* F_SETFL O_APPEND: writes land at EOF regardless of the offset. */
+    if (ufcntl(fd, F_SETFL, O_APPEND) != 0) fail("setfl append");
+    if (ulseek(fd, 0, SEEK_SET) != 0) fail("append lseek");
+    if (uwrite(fd, "Z", 1) != 1) fail("append write");
+    if (upread(fd, pb, 6, 0) != 6 ||
+        !bytes_are((const u8 *)pb, "aXYdeZ", 6)) fail("append data");
+    uputs("fcntl: O_APPEND ok\n");
+
+    uclose(hi2);
+    uclose(hi);
+    uclose(fd);
+    uunlink("/abi4.txt");
+
+    uputs("abi4 ok\n");
     uexit(0);
     for (;;) __asm__ volatile("hlt");
 }
