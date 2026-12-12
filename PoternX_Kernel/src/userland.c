@@ -2,6 +2,7 @@
 #include "console.h"
 #include "gfx.h"
 #include "gdt.h"
+#include "ahci.h"
 #include "ata.h"
 #include "io.h"
 #include "pit.h"
@@ -788,6 +789,21 @@ void userfs_mark_dirty(void)
     g_userfs_dirty = 1;
 }
 
+/* Snapshot disk access: AHCI DMA when a SATA disk was found at boot,
+ * legacy ATA PIO otherwise (the 128-sector chunking below suits both;
+ * PIO caps a command at 255 sectors). */
+static int disk_read_sectors(u32 lba, u16 count, void *buf)
+{
+    if (ahci_available()) return ahci_read_sectors(lba, count, buf);
+    return ata_read_sectors(lba, count, buf);
+}
+
+static int disk_write_sectors(u32 lba, u16 count, const void *buf)
+{
+    if (ahci_available()) return ahci_write_sectors(lba, count, buf);
+    return ata_write_sectors(lba, count, buf);
+}
+
 /* The PIO driver takes at most 255 sectors per command, so a 288-sector
  * v3 slot moves in 128-sector chunks. */
 static int userfs_disk_read_slot(u32 slot, void *buf)
@@ -796,7 +812,7 @@ static int userfs_disk_read_slot(u32 slot, void *buf)
     while (done < USERFS_DISK_SLOT_SECTORS) {
         u32 chunk = USERFS_DISK_SLOT_SECTORS - done;
         if (chunk > 128u) chunk = 128u;
-        if (ata_read_sectors(USERFS_SLOT_LBA(slot) + done, (u16)chunk,
+        if (disk_read_sectors(USERFS_SLOT_LBA(slot) + done, (u16)chunk,
                              (u8 *)buf + done * 512u) != 0) return -1;
         done += chunk;
     }
@@ -809,7 +825,7 @@ static int userfs_disk_write_slot(u32 slot, const void *buf)
     while (done < USERFS_DISK_SLOT_SECTORS) {
         u32 chunk = USERFS_DISK_SLOT_SECTORS - done;
         if (chunk > 128u) chunk = 128u;
-        if (ata_write_sectors(USERFS_SLOT_LBA(slot) + done, (u16)chunk,
+        if (disk_write_sectors(USERFS_SLOT_LBA(slot) + done, (u16)chunk,
                               (const u8 *)buf + done * 512u) != 0) return -1;
         done += chunk;
     }
@@ -822,7 +838,7 @@ int userfs_save(void)
 
     userfs_disk_header_t *h = &g_userfs_header.hdr;
     int have_header = 0;
-    if (ata_read_sectors(USERFS_DISK_HEADER_LBA, 1, g_userfs_header.raw) == 0 &&
+    if (disk_read_sectors(USERFS_DISK_HEADER_LBA, 1, g_userfs_header.raw) == 0 &&
         userfs_header_valid(h)) {
         have_header = 1;
         g_userfs_active = h->active;
@@ -866,7 +882,7 @@ int userfs_save(void)
     h->checksum = 0;
     h->checksum = userfs_checksum(h, USERFS_HDR_CRC_OFF);
 
-    if (ata_write_sectors(USERFS_DISK_HEADER_LBA, 1,
+    if (disk_write_sectors(USERFS_DISK_HEADER_LBA, 1,
                           g_userfs_header.raw) != 0) return -1;
 
     g_userfs_active = slot;
@@ -938,7 +954,7 @@ static int userfs_load_legacy(int prefer_previous)
     userfs_disk_header_t *h = &g_userfs_header.hdr;
     u32 active = 0;
     int have_header = 0;
-    if (ata_read_sectors(USERFS_LEGACY_HEADER_LBA, 1,
+    if (disk_read_sectors(USERFS_LEGACY_HEADER_LBA, 1,
                          g_userfs_header.raw) == 0 &&
         userfs_header_valid(h)) {
         have_header = 1;
@@ -951,7 +967,7 @@ static int userfs_load_legacy(int prefer_previous)
     u32 start = have_header && prefer_previous ? (active ^ 1u) : active;
     for (u32 attempt = 0; attempt < USERFS_DISK_SLOTS; attempt++) {
         u32 slot = (start + attempt) & 1u;
-        if (ata_read_sectors(USERFS_LEGACY_SLOT_LBA(slot),
+        if (disk_read_sectors(USERFS_LEGACY_SLOT_LBA(slot),
                              USERFS_LEGACY_SLOT_SECTORS,
                              g_userfs_disk.raw) != 0) return -1;
         if (!userfs_legacy_valid(d)) continue;
@@ -982,7 +998,7 @@ static int userfs_load_from(int prefer_previous)
 {
     userfs_disk_header_t *h = &g_userfs_header.hdr;
     int have_header = 0;
-    if (ata_read_sectors(USERFS_DISK_HEADER_LBA, 1, g_userfs_header.raw) == 0 &&
+    if (disk_read_sectors(USERFS_DISK_HEADER_LBA, 1, g_userfs_header.raw) == 0 &&
         userfs_header_valid(h)) {
         have_header = 1;
         g_userfs_active = h->active;

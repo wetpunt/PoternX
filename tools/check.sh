@@ -149,6 +149,35 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Third boot: kernel still loads from IDE (PotLoader), but the userfs
+# snapshot disk is the AHCI/SATA copy, proving DMA read/write/flush.
+AHCI_IMG=build/ahci.img
+LOG3=build/serial3.log
+cp "$IMG" "$AHCI_IMG"
+rm -f "$LOG3"
+qemu-system-x86_64 -machine pc -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -display none \
+  -drive file="$IMG",format=raw,if=ide \
+  -device ich9-ahci,id=ahci0 \
+  -drive file="$AHCI_IMG",format=raw,if=none,id=ahcidisk \
+  -device ide-hd,bus=ahci0.0,drive=ahcidisk \
+  -boot c \
+  -serial file:"$LOG3" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu3.out 2>&1 &
+QPID=$!
+sleep 5
+send_cmd "cat /sysinfo.txt"
+send_cmd "write /ahci.txt via-ahci"
+send_cmd "savefs"
+send_cmd "rm /ahci.txt"
+send_cmd "loadfs"
+send_cmd "cat /ahci.txt"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -157,6 +186,10 @@ if [ ! -s "$LOG" ]; then
 fi
 if [ ! -s "$LOG2" ]; then
   echo "FAIL: no serial output on second boot"
+  exit 1
+fi
+if [ ! -s "$LOG3" ]; then
+  echo "FAIL: no serial output on AHCI boot"
   exit 1
 fi
 
@@ -283,6 +316,8 @@ expect "keepme"                      "userfs persisted contents"
 expect "userfs restored from disk"   "userfs auto-load at boot" "$LOG2"
 expect "keepme"                      "persisted file survives reboot" "$LOG2"
 expect "later"                       "autosaved file survives reboot" "$LOG2"
+expect "ahci: SATA disk ready"       "AHCI disk identified" "$LOG3"
+expect "via-ahci"                    "AHCI write/save/loadfs round-trip" "$LOG3"
 
 if grep -qF "virtio-gpu 2D" "$LOG"; then
   grep -F "video      :" "$LOG" | head -1 | sed 's/^/  info  /'

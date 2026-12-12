@@ -1,5 +1,6 @@
 #include "types.h"
 #include "acpi.h"
+#include "ahci.h"
 #include "bootinfo.h"
 #include "console.h"
 #include "gfx.h"
@@ -122,6 +123,8 @@ void kmain(pot_bootinfo_t *bi)
     kprintf_colored(VGA_LIGHT_GREEN, "[  ok  ] ");
     kprintf("kernel heap: %llu KiB at %p\n",
             heap_total_bytes() / 1024, (void *)(uintptr_t)heap_start());
+
+    ahci_init();
 
     {
         int rc = userfs_load();

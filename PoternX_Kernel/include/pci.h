@@ -11,6 +11,9 @@ typedef struct {
 } pci_dev_t;
 
 int  pci_find(u16 vendor, u16 device, pci_dev_t *out);
+/* Find by 24-bit class code (base<<16 | sub<<8 | prog-if), e.g. 0x010601
+ * for a SATA AHCI controller. */
+int  pci_find_class(u32 class24, pci_dev_t *out);
 
 u8   pci_cfg_read8(const pci_dev_t *d, u8 off);
 u16  pci_cfg_read16(const pci_dev_t *d, u8 off);

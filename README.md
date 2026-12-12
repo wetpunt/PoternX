@@ -104,6 +104,14 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   performs a real S5 transition on hardware; `reboot` uses the FADT reset
   register when present. QEMU port writes and `isa-debug-exit` remain as
   fallbacks.
+- **AHCI driver (main, after 1.3).** A polled SATA AHCI driver finds the
+  controller by PCI class, brings up the first populated port and serves
+  the userfs snapshot disk with DMA EXT transfers (`READ`/`WRITE` +
+  `FLUSH CACHE EXT`); legacy ATA PIO remains the fallback when no SATA
+  disk is present. PotLoader still loads the kernel through IDE ports
+  (or BIOS int13 for stage1), so booting an image that lives only on a
+  SATA drive waits on bootloader AHCI support — the regression test
+  boots from IDE and proves the snapshot round-trip on an AHCI disk.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -117,7 +125,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   and a v2 snapshot is migrated automatically.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 112 checks, 0 failures, and
+- **Verified offline.** `make test` reports 114 checks, 0 failures, and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 

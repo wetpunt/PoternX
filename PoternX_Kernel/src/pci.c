@@ -78,6 +78,38 @@ int pci_find(u16 vendor, u16 device, pci_dev_t *out)
     return 0;
 }
 
+static int pci_scan_class_bus(u8 bus, u32 class24, pci_dev_t *out)
+{
+    for (u8 dev = 0; dev < 32; dev++) {
+        for (u8 func = 0; func < 8; func++) {
+            pci_dev_t d;
+
+            d.bus = bus;
+            d.dev = dev;
+            d.func = func;
+            if (pci_cfg_read16(&d, 0x00) == 0xFFFF) continue;
+            if ((pci_cfg_read32(&d, 0x08) >> 8) == class24) {
+                *out = d;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int pci_find_class(u32 class24, pci_dev_t *out)
+{
+    if (pci_scan_class_bus(0, class24, out)) {
+        return 1;
+    }
+    for (u16 bus = 1; bus < 256; bus++) {
+        if (pci_scan_class_bus((u8)bus, class24, out)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 u64 pci_bar(const pci_dev_t *d, int bar)
 {
     u8 off;
