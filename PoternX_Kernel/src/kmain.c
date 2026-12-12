@@ -16,6 +16,7 @@
 #include "pmm.h"
 #include "heap.h"
 #include "cpu.h"
+#include "smp.h"
 #include "virtio_net.h"
 #include "rtc.h"
 #include "panic.h"
@@ -144,6 +145,7 @@ void kmain(pot_bootinfo_t *bi)
 
     cpu_init();
     cpu_print_info();
+    smp_init();
 
     if (vnet_init()) {
         ok("virtio-net ready");

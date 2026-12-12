@@ -8,6 +8,7 @@
 #include "keyboard.h"
 #include "mouse.h"
 #include "panic.h"
+#include "smp.h"
 
 typedef struct {
     u16 offset_low;
@@ -76,6 +77,7 @@ extern void irq12(void);
 extern void irq13(void);
 extern void irq14(void);
 extern void irq15(void);
+extern void isr_smp_ipi(void);
 
 static void idt_set_gate(u8 vector, void (*handler)(void), u8 type_attr)
 {
@@ -118,9 +120,15 @@ void idt_init(void)
     for (int i = 0; i < 16; i++) {
         idt_set_gate((u8)(32 + i), irqs[i], 0x8E);
     }
+    idt_set_gate(SMP_IPI_VECTOR, isr_smp_ipi, 0x8E);
 
     idtr.limit = (u16)(sizeof(idt) - 1);
     idtr.base  = (u64)(uintptr_t)idt;
+    idt_apply();
+}
+
+void idt_apply(void)
+{
     __asm__ volatile("lidt %0" : : "m"(idtr) : "memory");
 }
 
@@ -203,6 +211,11 @@ void isr_dispatch(regs_t *regs)
             break;
         }
         pic_eoi(irq);
+        return;
+    }
+
+    if (regs->vector == SMP_IPI_VECTOR) {
+        smp_handle_ipi();
         return;
     }
 

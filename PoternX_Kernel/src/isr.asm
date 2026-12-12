@@ -79,6 +79,13 @@ IRQ_STUB 13, 45
 IRQ_STUB 14, 46
 IRQ_STUB 15, 47
 
+; SMP diagnostic IPI (LAPIC vector 240, see smp.c)
+global isr_smp_ipi
+isr_smp_ipi:
+    push qword 0
+    push qword 240
+    jmp isr_common
+
 isr_common:
     push rax
     push rbx

@@ -6,6 +6,7 @@
 #include "pmm.h"
 #include "heap.h"
 #include "cpu.h"
+#include "smp.h"
 #include "rtc.h"
 #include "panic.h"
 #include "selftest.h"
@@ -52,6 +53,7 @@ static void cmd_help(void)
     kputs("  mem               physical memory and heap statistics\n");
     kputs("  heap              heap block dump\n");
     kputs("  cpu               CPUID vendor/brand/features\n");
+    kputs("  smp               online CPUs (MADT/LAPIC) + IPI probe\n");
     kputs("  video [WxH]       framebuffer details / set mode (virtio-gpu)\n");
     kputs("  net / net arp     adapter status / ARP test\n");
     kputs("  ping [host]       ICMP echo test via virtio-net\n");
@@ -397,6 +399,8 @@ void shell_execute_line(char *line)
         heap_dump();
     } else if (!strcmp(cmd, "cpu")) {
         cpu_print_info();
+    } else if (!strcmp(cmd, "smp")) {
+        smp_print_info();
     } else if (!strcmp(cmd, "video")) {
         cmd_video(argv, argc);
     } else if (!strcmp(cmd, "net")) {

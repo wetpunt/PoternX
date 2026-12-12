@@ -269,6 +269,18 @@ $(USERFS_HDR): $(wildcard $(USERFS_SRC)/*) tools/mkfs.py
 
 $(BUILD)/obj/userland.o: $(USER_HDRS)
 
+# SMP trampoline: flat real/protected/long-mode stub embedded as bytes.
+$(BUILD)/smp_tramp.bin: PoternX_Kernel/smp_tramp.asm
+	@mkdir -p $(dir $@)
+	@echo "  NASM  $<"
+	@$(NASM) -f bin $< -o $@
+
+$(BUILD)/smp_tramp.h: $(BUILD)/smp_tramp.bin tools/mkheader.py
+	@echo "  TRAMP $@"
+	@python3 tools/mkheader.py $< $@ smp_trampoline_bin
+
+$(BUILD)/obj/smp.o: $(BUILD)/smp_tramp.h
+
 $(BUILD)/PoternX_Kernel.elf: $(OBJS) PoternX_Kernel/linker.ld
 	@echo "  LD    $@"
 	@$(LD) $(LDFLAGS) -o $@ $(OBJS)

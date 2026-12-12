@@ -9,3 +9,8 @@
 #define GDT_TSS         0x38
 
 void gdt_init(void);
+/* Reload GDTR/CS/segments (and TR when load_tss) from the tables
+ * gdt_init built.  SMP application processors call this with
+ * load_tss=0 to land on the kernel GDT without LTR-ing the BSP's
+ * already-busy TSS descriptor. */
+void gdt_apply(int load_tss);

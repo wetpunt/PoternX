@@ -136,6 +136,15 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   The PotLoader VBE and UEFI GOP framebuffers stay at the mode the
   bootloader/firmware chose, so Settings shows them as fixed and window
   transitions apply instantly there instead of animating.
+- **SMP bring-up (main, after 1.3).** The kernel parses the ACPI MADT,
+  initializes each local APIC and starts the application processors
+  through an INIT/SIPI trampoline at `0x8000`; every AP adopts the
+  kernel GDT/IDT, enables its LAPIC and answers a fixed-vector IPI
+  probe (the `smp` shell command re-runs the probe and lists per-CPU
+  IPI counts). Scheduling and drivers stay on the BSP for now — the
+  APs park in `hlt` after reporting online, so extra cores are proven
+  reachable without racing the single-core kernel state. A seventh
+  `check.sh` boot (`-smp 4`) proves the bring-up.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -150,8 +159,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
-- **Verified offline.** `make test` reports 126 checks, 0 failures
-  (123 without OVMF, which skips the UEFI boot), and
+- **Verified offline.** `make test` reports 130 checks, 0 failures
+  (127 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -351,6 +360,7 @@ touch <f>         mkdir <dir>       rmdir <dir>
 rm <f>            mv <old> <new>    cp <src> <dst>
 stat <f>          cd [path]         pwd
 savefs / loadfs   commit / undo userfs snapshot
+smp               list CPUs, IPI probe
 halt              poweroff / quit
 ```
 

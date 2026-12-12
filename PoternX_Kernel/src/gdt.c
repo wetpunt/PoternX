@@ -64,6 +64,11 @@ void gdt_init(void)
     gdtr.limit = (u16)(sizeof(gdt_entries) - 1);
     gdtr.base  = (u64)(uintptr_t)gdt_entries;
 
+    gdt_apply(1);
+}
+
+void gdt_apply(int load_tss)
+{
     __asm__ volatile("lgdt %0" : : "m"(gdtr) : "memory");
     /* Reload CS explicitly: lgdt alone leaves the old selector in
      * CS. PotLoader jumps in on 0x18 (still a code descriptor here),
@@ -84,5 +89,9 @@ void gdt_init(void)
         "mov %%ax, %%fs\n"
         "mov %%ax, %%gs\n"
         : : : "ax", "memory");
+    /* APs pass load_tss=0: the shared TSS descriptor is already busy
+     * on the BSP, and LTR of a busy TSS raises #GP.  Ring-0 interrupts
+     * on an AP never need TR (IST stacks are unset, no ring-3 here). */
+    if (!load_tss) return;
     __asm__ volatile("ltr %%ax" : : "a"((u16)GDT_TSS) : "memory");
 }

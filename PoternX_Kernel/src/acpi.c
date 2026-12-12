@@ -45,6 +45,12 @@ static int sig_is(u64 addr, const char *sig)
     return 1;
 }
 
+#define ACPI_MAX_CPUS 64
+static acpi_cpu_entry_t s_madt_cpus[ACPI_MAX_CPUS];
+static int s_madt_cpu_count;
+static u64 s_lapic_addr = 0xFEE00000ULL;
+static int s_madt_seen;
+
 /* Standard descriptor table header: signature@0, length@4. */
 static u32 sdt_length(u64 addr)
 {
@@ -151,6 +157,35 @@ static int dsdt_slp_types(u64 dsdt, u32 length)
 
 /* --- RSDP / RSDT / FADT ---------------------------------------------- */
 
+/* MADT ("APIC"): local APIC address at +36, entries at +44.  Entry
+ * type 0 is a processor LAPIC: APIC id at +2, flags (enabled = bit 0)
+ * at +4.  Other entry types are skipped by their length byte. */
+static void parse_madt(u64 madt)
+{
+    u32 length = sdt_length(madt);
+    if (!length || length < 44 || !sig_is(madt, "APIC") ||
+        !checksum_ok(madt, length) || s_madt_seen) {
+        return;
+    }
+    s_madt_seen = 1;
+
+    u32 lapic = rd32(madt + 36);
+    if (lapic) s_lapic_addr = lapic;
+
+    for (u32 off = 44; off + 2 <= length; ) {
+        u8 type = rd8(madt + off);
+        u32 elen = rd8(madt + off + 1);
+        if (elen < 2 || off + elen > length) break;
+        if (type == 0 && elen >= 8 &&
+            s_madt_cpu_count < ACPI_MAX_CPUS) {
+            s_madt_cpus[s_madt_cpu_count].apic_id = rd8(madt + off + 2);
+            s_madt_cpus[s_madt_cpu_count].flags = rd32(madt + off + 4);
+            s_madt_cpu_count++;
+        }
+        off += elen;
+    }
+}
+
 static void parse_fadt(u64 fadt)
 {
     u32 length = sdt_length(fadt);
@@ -200,11 +235,14 @@ static void parse_sdt(u64 sdt)
     if (!is_xsdt && !sig_is(sdt, "RSDT")) return;
 
     u32 count = is_xsdt ? (length - 36) / 8 : (length - 36) / 4;
-    for (u32 i = 0; i < count && !s_found; i++) {
+    for (u32 i = 0; i < count; i++) {
         u64 entry = is_xsdt ? rd64(sdt + 36 + (u64)i * 8)
                             : rd32(sdt + 36 + (u64)i * 4);
-        if (entry && sig_is(entry, "FACP")) {
+        if (!entry) continue;
+        if (!s_found && sig_is(entry, "FACP")) {
             parse_fadt(entry);
+        } else if (sig_is(entry, "APIC")) {
+            parse_madt(entry);
         }
     }
 }
@@ -273,6 +311,20 @@ void acpi_init(void)
 int acpi_available(void)
 {
     return s_found;
+}
+
+int acpi_madt_cpus(acpi_cpu_entry_t *out, int max)
+{
+    int n = s_madt_cpu_count < max ? s_madt_cpu_count : max;
+    for (int i = 0; i < n; i++) {
+        out[i] = s_madt_cpus[i];
+    }
+    return n;
+}
+
+u64 acpi_lapic_addr(void)
+{
+    return s_lapic_addr;
 }
 
 int acpi_shutdown(void)

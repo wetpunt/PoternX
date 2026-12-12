@@ -275,6 +275,25 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Seventh boot: SMP. Four vCPUs; the MADT APs must come up through the
+# LAPIC INIT/SIPI trampoline, answer the fixed IPI probe, and show up
+# in the shell `smp` listing. Drivers/scheduler stay on the BSP.
+LOG7=build/serial7.log
+rm -f "$LOG7"
+qemu-system-x86_64 -machine pc -smp 4 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG7" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu7.out 2>&1 &
+QPID=$!
+sleep 6
+send_cmd "smp"
+send_cmd "runelf abi"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -299,6 +318,10 @@ if [ "$HAVE_UEFI" -eq 1 ] && [ ! -s "$LOG5" ]; then
 fi
 if [ ! -s "$LOG6" ]; then
   echo "FAIL: no serial output on SATA-only boot"
+  exit 1
+fi
+if [ ! -s "$LOG7" ]; then
+  echo "FAIL: no serial output on SMP boot"
   exit 1
 fi
 
@@ -436,6 +459,10 @@ expect "via-nvme"                    "NVMe write/save/loadfs round-trip" "$LOG4"
 expect "PoternX Kernel v"            "SATA-only boot reaches kernel" "$LOG6"
 expect "ahci: SATA disk ready"       "SATA-only boot disk via AHCI" "$LOG6"
 expect "via-sata-boot"               "SATA-only write/save/loadfs round-trip" "$LOG6"
+expect "smp: 4 CPU(s) online (3 AP(s) started, BSP APIC 0), IPI probe ok" "SMP APs started via INIT/SIPI" "$LOG7"
+expect "smp: 4 CPU(s) known, 4 online, IPI probe ok" "shell smp re-probe" "$LOG7"
+expect "cpu3: APIC 3, online"         "shell smp lists last AP" "$LOG7"
+expect "abi4 ok"                      "ABI batch 4 under SMP" "$LOG7"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"

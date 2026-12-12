@@ -10,4 +10,8 @@ typedef struct {
 } PACKED regs_t;
 
 void idt_init(void);
+/* Reload IDTR from the table idt_init built (SMP APs). */
+void idt_apply(void);
 void isr_dispatch(regs_t *regs);
+
+#define SMP_IPI_VECTOR 240
