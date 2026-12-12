@@ -65,6 +65,17 @@ void gdt_init(void)
     gdtr.base  = (u64)(uintptr_t)gdt_entries;
 
     __asm__ volatile("lgdt %0" : : "m"(gdtr) : "memory");
+    /* Reload CS explicitly: lgdt alone leaves the old selector in
+     * CS. PotLoader jumps in on 0x18 (still a code descriptor here),
+     * but UEFI firmware enters on its own GDT -- often CS=0x38,
+     * which is the TSS slot in this table and faults on the first
+     * interrupt return. A far return onto 0x08 fixes CS for both. */
+    __asm__ volatile(
+        "pushq $8\n"
+        "pushq $1f\n"
+        "lretq\n"
+        "1:\n"
+        ::: "memory");
     __asm__ volatile(
         "mov $0x10, %%ax\n"
         "mov %%ax, %%ds\n"

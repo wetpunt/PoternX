@@ -205,6 +205,43 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Fifth boot (only with OVMF installed): kernel loads from the ESP
+# image under UEFI; the BIOS image is the snapshot disk (via the q35
+# built-in AHCI). Skipped, not failed, when no OVMF firmware exists.
+LOG5=build/serial5.log
+OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+HAVE_UEFI=0
+if [ -f "$OVMF_CODE" ] && [ -f "$OVMF_VARS" ] && [ -f build/poternx-uefi.img ]; then
+  HAVE_UEFI=1
+  cp "$OVMF_VARS" build/ovmf_vars.fd
+  rm -f "$LOG5"
+  qemu-system-x86_64 -machine q35 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+    -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+    -drive if=pflash,format=raw,file=build/ovmf_vars.fd \
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+    -display none \
+    -drive file=build/poternx-uefi.img,format=raw,if=virtio \
+    -drive file="$IMG",format=raw,if=ide \
+    -boot order=c \
+    -serial file:"$LOG5" \
+    -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu5.out 2>&1 &
+  QPID=$!
+  sleep 10
+  send_cmd "cat /sysinfo.txt"
+  send_cmd "write /uefi.txt via-uefi"
+  send_cmd "savefs"
+  send_cmd "rm /uefi.txt"
+  send_cmd "loadfs"
+  send_cmd "cat /uefi.txt"
+  python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+  sleep 0.3
+  kill $QPID 2>/dev/null
+  wait $QPID 2>/dev/null
+else
+  echo "  info  OVMF not found, skipping UEFI boot"
+fi
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -221,6 +258,10 @@ if [ ! -s "$LOG3" ]; then
 fi
 if [ ! -s "$LOG4" ]; then
   echo "FAIL: no serial output on NVMe boot"
+  exit 1
+fi
+if [ "$HAVE_UEFI" -eq 1 ] && [ ! -s "$LOG5" ]; then
+  echo "FAIL: no serial output on UEFI boot"
   exit 1
 fi
 
@@ -351,6 +392,11 @@ expect "ahci: SATA disk ready"       "AHCI disk identified" "$LOG3"
 expect "via-ahci"                    "AHCI write/save/loadfs round-trip" "$LOG3"
 expect "nvme: namespace ready"       "NVMe namespace identified" "$LOG4"
 expect "via-nvme"                    "NVMe write/save/loadfs round-trip" "$LOG4"
+if [ "$HAVE_UEFI" -eq 1 ]; then
+expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
+expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"
+expect "via-uefi"                     "UEFI write/save/loadfs round-trip" "$LOG5"
+fi
 
 if grep -qF "virtio-gpu 2D" "$LOG"; then
   grep -F "video      :" "$LOG" | head -1 | sed 's/^/  info  /'

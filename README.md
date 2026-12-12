@@ -117,6 +117,15 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   snapshot disk with Read/Write commands (PRP1/PRP2/PRP-list, up to 128
   sectors per command). Disk priority is NVMe, then AHCI, then ATA PIO;
   a fourth `check.sh` boot proves the NVMe round-trip the same way.
+- **UEFI boot (main, after 1.3).** `make uefi` builds a GPT disk whose
+  FAT16 ESP (`tools/mkesp.py`) holds `BOOTX64.EFI`, a clang/lld PE
+  application that embeds the kernel, converts the UEFI memory map to
+  the same boot-info block the BIOS path uses, takes the GOP
+  framebuffer and RSDP, exits boot services and jumps to the kernel.
+  `make run-uefi` boots it under OVMF (`apt install ovmf`); the BIOS
+  image rides along as the snapshot disk, since userfs slots at LBA
+  4096 must not live inside the ESP. A fifth `check.sh` boot exercises
+  it whenever OVMF is present.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -130,7 +139,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   and a v2 snapshot is migrated automatically.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 116 checks, 0 failures, and
+- **Verified offline.** `make test` reports 119 checks, 0 failures
+  (116 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -138,6 +148,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 
 ```bash
 sudo apt install nasm clang lld make python3 qemu-system-x86_64
+sudo apt install ovmf   # optional: enables the UEFI boot in make test / make run-uefi
 ```
 
 ## Build and run
@@ -145,6 +156,8 @@ sudo apt install nasm clang lld make python3 qemu-system-x86_64
 ```bash
 make            # build/poternx.img
 make run        # boot in QEMU (serial on stdio)
+make uefi       # build/poternx-uefi.img (GPT ESP with BOOTX64.EFI)
+make run-uefi   # boot the UEFI image under OVMF (needs the ovmf package)
 make test       # headless boot test, checks the serial log
 make verify     # clean build + offline test + visible GUI/HTTP check
 make screenshot # drive the shell over the monitor, save build/shot_*.png
@@ -340,6 +353,8 @@ commands the driver has completed.
 PotLoader/boot.asm        stage 1: MBR, INT 13h extended read, jumps to stage 2
 PotLoader/stage2.asm      stage 2: A20, E820, font, VBE, ATA PIO, page tables,
                           long mode
+PotLoader/efi_main.c      UEFI loader: GOP framebuffer, memory-map conversion,
+                          ExitBootServices, jumps to kernel at 0x100000
 PoternX_Kernel/linker.ld  link script, entry at 0x100000
 PoternX_Kernel/include/   kernel headers
 PoternX_Kernel/src/       kernel implementation

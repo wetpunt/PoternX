@@ -73,7 +73,7 @@ USER_HDRS      := $(USER_HDR_H) $(USER_HDR_I) $(USER_HDR_HEAP) \
                   $(USER_HDR_DNS) $(USER_HDR_HTTP) $(USER_HDR_ABI) $(USER_HDR_PROC) $(USERFS_HDR)
 
 .DEFAULT_GOAL := all
-.PHONY: all run test screenshot font verify clean
+.PHONY: all run run-uefi uefi test screenshot font verify clean
 
 # Regenerate the embedded Noto Sans bitmap from the installed TTF.  The
 # generated header is checked in, so normal builds do not need Pillow.
@@ -294,10 +294,55 @@ $(BUILD)/stage2.bin: PotLoader/stage2.asm $(BUILD)/kernel.bin $(BUILD)/PoternX_K
 $(IMG): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin tools/mkimage.py
 	@python3 tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin $@
 
+# --- UEFI boot: PotLoader/efi_main.c embeds the kernel, hands off via
+# ExitBootServices, and jumps to the kernel at 0x100000. The ESP image
+# is a GPT disk with a FAT16 EFI system partition (tools/mkesp.py).
+EFI_APP    := $(BUILD)/BOOTX64.EFI
+EFI_IMG    := $(BUILD)/poternx-uefi.img
+EFI_EMBED  := $(BUILD)/kernel_embed.h
+OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
+
+$(EFI_EMBED): $(BUILD)/kernel.bin $(BUILD)/PoternX_Kernel.elf tools/mkheader.py
+	@echo "  EFIBIN $@"
+	@python3 tools/mkheader.py $(BUILD)/kernel.bin $@ poternx_kernel_bin
+	@ke=$$(nm $(BUILD)/PoternX_Kernel.elf | awk '$$3 == "__kernel_end" { print $$1 }'); \
+	 echo "#define POTERNX_KERNEL_RESERVED $$((0x$$ke - 0x100000))u" >> $@
+
+$(BUILD)/obj/efi_main.o: PotLoader/efi_main.c $(EFI_EMBED)
+	@mkdir -p $(dir $@)
+	@echo "  CC    $< (UEFI)"
+	@$(CC) --target=x86_64-windows -O2 -g -Wall -Wextra -Wno-unused-parameter \
+	    -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
+	    -I PoternX_Kernel/include -I$(BUILD) -c $< -o $@
+
+$(EFI_APP): $(BUILD)/obj/efi_main.o
+	@echo "  LD    $@"
+	@$(CC) --target=x86_64-windows -fuse-ld=lld -nostdlib \
+	    -Wl,-entry:efi_main -Wl,-subsystem:efi_application -o $@ $^
+
+$(EFI_IMG): $(EFI_APP) tools/mkesp.py
+	@python3 tools/mkesp.py $(EFI_APP) $@
+
+uefi: $(EFI_IMG)
+
+# UEFI run needs OVMF firmware (Debian: apt install ovmf) and a writable
+# copy of the variables store. The ESP disk boots the kernel; the BIOS
+# image rides along as the userfs snapshot disk (its LBA 4096 slots sit
+# outside every GPT partition here because the snapshot path uses the
+# second disk, never the ESP disk).
+run-uefi: $(IMG) $(EFI_IMG)
+	@cp $(OVMF_VARS) $(BUILD)/ovmf_vars.fd
+	$(QEMU) -machine q35 -m 256M -device virtio-vga \
+	    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	    -drive if=pflash,format=raw,file=$(BUILD)/ovmf_vars.fd \
+	    -drive file=$(EFI_IMG),format=raw,if=virtio \
+	    -drive file=$(IMG),format=raw,if=ide -boot order=c -serial stdio
+
 run: $(IMG)
 	$(QEMU) $(QFLAGS) -drive file=$(IMG),format=raw,if=ide -boot c -serial stdio
 
-test: $(IMG)
+test: $(IMG) $(EFI_IMG)
 	@bash tools/check.sh
 
 # Full offline verification: rebuild, regression, deploy and visible GUI/HTTP.

@@ -4,6 +4,8 @@
 
 #define POT_BOOT_MAGIC   0x31544F50u   /* 'POT1' */
 #define POT_BOOT_VERSION 2u
+/* boot_drive sentinel when the UEFI loader hands off (BIOS passes DL). */
+#define POT_BOOT_DRIVE_UEFI 0x49464555u   /* 'UEFI' */
 
 typedef struct {
     u32 magic;

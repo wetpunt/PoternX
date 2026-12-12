@@ -62,6 +62,9 @@ void kmain(pot_bootinfo_t *bi)
 
     kprintf("boot info  : magic %#x, version %u, boot drive 0x%x\n",
             bi->magic, bi->version, bi->boot_drive);
+    if (bi->boot_drive == POT_BOOT_DRIVE_UEFI) {
+        kputs("firmware   : UEFI handoff (OVMF-style)\n");
+    }
     kprintf("kernel     : %p .. %p (%llu KiB)\n",
             (void *)(uintptr_t)bi->kernel_phys,
             (void *)(uintptr_t)(bi->kernel_phys + bi->kernel_size),
