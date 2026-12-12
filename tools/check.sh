@@ -178,6 +178,33 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Fourth boot: same trick with an NVMe snapshot disk (priority over AHCI).
+NVME_IMG=build/nvme.img
+LOG4=build/serial4.log
+cp "$IMG" "$NVME_IMG"
+rm -f "$LOG4"
+qemu-system-x86_64 -machine pc -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -display none \
+  -drive file="$IMG",format=raw,if=ide \
+  -drive file="$NVME_IMG",format=raw,if=none,id=nvmedisk \
+  -device nvme,drive=nvmedisk,serial=nvme0 \
+  -boot c \
+  -serial file:"$LOG4" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu4.out 2>&1 &
+QPID=$!
+sleep 5
+send_cmd "cat /sysinfo.txt"
+send_cmd "write /nvme.txt via-nvme"
+send_cmd "savefs"
+send_cmd "rm /nvme.txt"
+send_cmd "loadfs"
+send_cmd "cat /nvme.txt"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -190,6 +217,10 @@ if [ ! -s "$LOG2" ]; then
 fi
 if [ ! -s "$LOG3" ]; then
   echo "FAIL: no serial output on AHCI boot"
+  exit 1
+fi
+if [ ! -s "$LOG4" ]; then
+  echo "FAIL: no serial output on NVMe boot"
   exit 1
 fi
 
@@ -318,6 +349,8 @@ expect "keepme"                      "persisted file survives reboot" "$LOG2"
 expect "later"                       "autosaved file survives reboot" "$LOG2"
 expect "ahci: SATA disk ready"       "AHCI disk identified" "$LOG3"
 expect "via-ahci"                    "AHCI write/save/loadfs round-trip" "$LOG3"
+expect "nvme: namespace ready"       "NVMe namespace identified" "$LOG4"
+expect "via-nvme"                    "NVMe write/save/loadfs round-trip" "$LOG4"
 
 if grep -qF "virtio-gpu 2D" "$LOG"; then
   grep -F "video      :" "$LOG" | head -1 | sed 's/^/  info  /'

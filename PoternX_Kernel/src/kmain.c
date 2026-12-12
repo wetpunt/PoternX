@@ -1,6 +1,7 @@
 #include "types.h"
 #include "acpi.h"
 #include "ahci.h"
+#include "nvme.h"
 #include "bootinfo.h"
 #include "console.h"
 #include "gfx.h"
@@ -125,6 +126,7 @@ void kmain(pot_bootinfo_t *bi)
             heap_total_bytes() / 1024, (void *)(uintptr_t)heap_start());
 
     ahci_init();
+    nvme_init();
 
     {
         int rc = userfs_load();

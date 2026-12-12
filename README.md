@@ -112,6 +112,11 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   (or BIOS int13 for stage1), so booting an image that lives only on a
   SATA drive waits on bootloader AHCI support — the regression test
   boots from IDE and proves the snapshot round-trip on an AHCI disk.
+- **NVMe driver (main, after 1.3).** A polled NVMe driver (PCI class
+  `0x010802`) brings up one admin and one I/O queue pair and serves the
+  snapshot disk with Read/Write commands (PRP1/PRP2/PRP-list, up to 128
+  sectors per command). Disk priority is NVMe, then AHCI, then ATA PIO;
+  a fourth `check.sh` boot proves the NVMe round-trip the same way.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -125,7 +130,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   and a v2 snapshot is migrated automatically.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 114 checks, 0 failures, and
+- **Verified offline.** `make test` reports 116 checks, 0 failures, and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
