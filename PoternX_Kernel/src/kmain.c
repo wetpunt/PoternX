@@ -1,5 +1,6 @@
 #include "types.h"
 #include "acpi.h"
+#include "ac97.h"
 #include "ahci.h"
 #include "nvme.h"
 #include "bootinfo.h"
@@ -131,6 +132,7 @@ void kmain(pot_bootinfo_t *bi)
 
     ahci_init();
     nvme_init();
+    ac97_init();
 
     {
         int rc = userfs_load();

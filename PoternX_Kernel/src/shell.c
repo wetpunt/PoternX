@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "ac97.h"
 #include "console.h"
 #include "keyboard.h"
 #include "string.h"
@@ -72,7 +73,8 @@ static void cmd_help(void)
     kputs("  cd / pwd          change/show cwd\n");
     kputs("  savefs / loadfs   commit / undo userfs snapshot\n");
     kputs("  color <0-15>      change the text colour\n");
-    kputs("  beep [hz] [ms]    PC speaker\n");
+    kputs("  beep [hz] [ms]    tone (AC97 if present, else PC speaker)\n");
+    kputs("  sound [hz] [ms]   AC97 status / play tone\n");
     kputs("  logo / snow       show a little art\n");
     kputs("  gui               framebuffer frame demo (ESC/Q to exit)\n");
     kputs("  runelf [image]    hello info heap writefile cat ls stat rm dir dns http abi\n");
@@ -340,9 +342,32 @@ static void cmd_beep(char **argv, int argc)
         ms = 150;
     }
     kprintf("beep: %u Hz for %u ms\n", hz, ms);
+    if (ac97_available() && ac97_play_tone(hz, ms) == 0) {
+        kprintf("beep: played via AC97\n");
+        return;
+    }
     speaker_on(hz);
     pit_sleep_ms(ms);
     speaker_off();
+}
+
+static void cmd_sound(char **argv, int argc)
+{
+    if (argc < 2) {
+        ac97_print_status();
+        return;
+    }
+    u32 hz = (u32)atoi(argv[1]);
+    u32 ms = (argc > 2) ? (u32)atoi(argv[2]) : 300;
+    if (hz == 0) {
+        hz = 880;
+    }
+    int rc = ac97_play_tone(hz, ms);
+    if (rc == 0) {
+        kprintf("sound: played %u Hz for %u ms via AC97\n", hz, ms);
+    } else {
+        kprintf("sound: playback failed (%d)\n", rc);
+    }
 }
 
 static void cmd_color(char **argv, int argc)
@@ -578,6 +603,8 @@ void shell_execute_line(char *line)
         cmd_color(argv, argc);
     } else if (!strcmp(cmd, "beep")) {
         cmd_beep(argv, argc);
+    } else if (!strcmp(cmd, "sound")) {
+        cmd_sound(argv, argc);
     } else if (!strcmp(cmd, "logo")) {
         cmd_logo();
     } else if (!strcmp(cmd, "snow")) {

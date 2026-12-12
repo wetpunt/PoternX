@@ -145,6 +145,13 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   APs park in `hlt` after reporting online, so extra cores are proven
   reachable without racing the single-core kernel state. A seventh
   `check.sh` boot (`-smp 4`) proves the bring-up.
+- **AC97 sound (main, after 1.3).** A polled Intel 82801AA AC97 driver
+  finds the controller by PCI id/class, cold-resets the codec, enables
+  variable-rate 48 kHz stereo output and plays tones through the
+  PCM-out bus-master stream (buffer-descriptor list, BCIS/DCH polling).
+  The shell's `beep` uses AC97 when present and falls back to the PC
+  speaker; `sound [hz] [ms]` reports status or plays a tone. The
+  seventh `check.sh` boot attaches the device and proves playback.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -159,8 +166,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
-- **Verified offline.** `make test` reports 130 checks, 0 failures
-  (127 without OVMF, which skips the UEFI boot), and
+- **Verified offline.** `make test` reports 133 checks, 0 failures
+  (130 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -361,6 +368,7 @@ rm <f>            mv <old> <new>    cp <src> <dst>
 stat <f>          cd [path]         pwd
 savefs / loadfs   commit / undo userfs snapshot
 smp               list CPUs, IPI probe
+sound [hz] [ms]   AC97 status / play tone
 halt              poweroff / quit
 ```
 

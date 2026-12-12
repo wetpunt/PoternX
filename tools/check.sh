@@ -275,19 +275,24 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
-# Seventh boot: SMP. Four vCPUs; the MADT APs must come up through the
-# LAPIC INIT/SIPI trampoline, answer the fixed IPI probe, and show up
-# in the shell `smp` listing. Drivers/scheduler stay on the BSP.
+# Seventh boot: SMP + AC97 sound. Four vCPUs; the MADT APs must come
+# up through the LAPIC INIT/SIPI trampoline, answer the fixed IPI
+# probe, and show up in the shell `smp` listing. Drivers/scheduler
+# stay on the BSP. The AC97 device (headless "none" audiodev) must
+# enumerate, report its codec, and complete a polled tone playback.
 LOG7=build/serial7.log
 rm -f "$LOG7"
 qemu-system-x86_64 -machine pc -smp 4 -m 256M -device virtio-vga -no-reboot -no-shutdown \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -audiodev none,id=snd0 -device AC97,audiodev=snd0 \
   -display none -drive file="$IMG",format=raw,if=ide -boot c \
   -serial file:"$LOG7" \
   -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu7.out 2>&1 &
 QPID=$!
 sleep 6
 send_cmd "smp"
+send_cmd "sound"
+send_cmd "sound 880 300"
 send_cmd "runelf abi"
 python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
 sleep 0.3
@@ -463,6 +468,9 @@ expect "smp: 4 CPU(s) online (3 AP(s) started, BSP APIC 0), IPI probe ok" "SMP A
 expect "smp: 4 CPU(s) known, 4 online, IPI probe ok" "shell smp re-probe" "$LOG7"
 expect "cpu3: APIC 3, online"         "shell smp lists last AP" "$LOG7"
 expect "abi4 ok"                      "ABI batch 4 under SMP" "$LOG7"
+expect "ac97: Intel 82801AA ready"    "AC97 controller + codec enumerated" "$LOG7"
+expect "sound: AC97 codec 0x8384:0x7600" "shell sound status" "$LOG7"
+expect "sound: played 880 Hz for 300 ms via AC97" "AC97 polled tone playback" "$LOG7"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"
