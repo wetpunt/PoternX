@@ -5,6 +5,7 @@
 #include "ahci.h"
 #include "ata.h"
 #include "nvme.h"
+#include "usb.h"
 #include "io.h"
 #include "pit.h"
 #include "idt.h"
@@ -797,6 +798,7 @@ static int disk_read_sectors(u32 lba, u16 count, void *buf)
 {
     if (nvme_available()) return nvme_read_sectors(lba, count, buf);
     if (ahci_available()) return ahci_read_sectors(lba, count, buf);
+    if (usb_available()) return usb_read_sectors(lba, count, buf);
     return ata_read_sectors(lba, count, buf);
 }
 
@@ -804,6 +806,7 @@ static int disk_write_sectors(u32 lba, u16 count, const void *buf)
 {
     if (nvme_available()) return nvme_write_sectors(lba, count, buf);
     if (ahci_available()) return ahci_write_sectors(lba, count, buf);
+    if (usb_available()) return usb_write_sectors(lba, count, buf);
     return ata_write_sectors(lba, count, buf);
 }
 

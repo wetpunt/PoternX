@@ -1,5 +1,6 @@
 #include "shell.h"
 #include "ac97.h"
+#include "usb.h"
 #include "console.h"
 #include "keyboard.h"
 #include "string.h"
@@ -75,6 +76,7 @@ static void cmd_help(void)
     kputs("  color <0-15>      change the text colour\n");
     kputs("  beep [hz] [ms]    tone (AC97 if present, else PC speaker)\n");
     kputs("  sound [hz] [ms]   AC97 status / play tone\n");
+    kputs("  usb               USB UHCI / mass-storage status\n");
     kputs("  logo / snow       show a little art\n");
     kputs("  gui               framebuffer frame demo (ESC/Q to exit)\n");
     kputs("  runelf [image]    hello info heap writefile cat ls stat rm dir dns http abi\n");
@@ -605,6 +607,8 @@ void shell_execute_line(char *line)
         cmd_beep(argv, argc);
     } else if (!strcmp(cmd, "sound")) {
         cmd_sound(argv, argc);
+    } else if (!strcmp(cmd, "usb")) {
+        usb_print_status();
     } else if (!strcmp(cmd, "logo")) {
         cmd_logo();
     } else if (!strcmp(cmd, "snow")) {

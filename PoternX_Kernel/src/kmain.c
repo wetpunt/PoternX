@@ -1,6 +1,7 @@
 #include "types.h"
 #include "acpi.h"
 #include "ac97.h"
+#include "usb.h"
 #include "ahci.h"
 #include "nvme.h"
 #include "bootinfo.h"
@@ -133,6 +134,8 @@ void kmain(pot_bootinfo_t *bi)
     ahci_init();
     nvme_init();
     ac97_init();
+    usb_init();                      /* before userfs_load: USB may be
+                                        the snapshot disk (fallback) */
 
     {
         int rc = userfs_load();

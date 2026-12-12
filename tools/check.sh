@@ -299,6 +299,35 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Eighth boot: USB mass storage. A piix3 UHCI controller carries a
+# usb-storage image (a copy of the boot disk); the kernel enumerates
+# it, speaks BOT, and userfs picks it as the snapshot disk (below
+# NVMe/AHCI, above ATA PIO), so write/savefs/loadfs round-trips
+# through USB sector transfers here.
+LOG8=build/serial8.log
+USBIMG=build/usb.img
+rm -f "$LOG8"
+cp "$IMG" "$USBIMG"
+qemu-system-x86_64 -machine pc -smp 1 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -device piix3-usb-uhci \
+  -drive file="$USBIMG",format=raw,if=none,id=usbd0 \
+  -device usb-storage,drive=usbd0 \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG8" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu8.out 2>&1 &
+QPID=$!
+sleep 6
+send_cmd "usb"
+send_cmd "write usbfile.txt from-usb"
+send_cmd "savefs"
+send_cmd "loadfs"
+send_cmd "cat usbfile.txt"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -327,6 +356,10 @@ if [ ! -s "$LOG6" ]; then
 fi
 if [ ! -s "$LOG7" ]; then
   echo "FAIL: no serial output on SMP boot"
+  exit 1
+fi
+if [ ! -s "$LOG8" ]; then
+  echo "FAIL: no serial output on USB boot"
   exit 1
 fi
 
@@ -471,6 +504,10 @@ expect "abi4 ok"                      "ABI batch 4 under SMP" "$LOG7"
 expect "ac97: Intel 82801AA ready"    "AC97 controller + codec enumerated" "$LOG7"
 expect "sound: AC97 codec 0x8384:0x7600" "shell sound status" "$LOG7"
 expect "sound: played 880 Hz for 300 ms via AC97" "AC97 polled tone playback" "$LOG7"
+expect "usb: UHCI mass storage ready" "UHCI enumeration + BOT ready" "$LOG8"
+expect "sectors x 512 B"              "shell usb status" "$LOG8"
+expect "userfs restored from previous snapshot" "loadfs over USB" "$LOG8"
+expect "from-usb"                     "USB write/save/loadfs round-trip" "$LOG8"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"
