@@ -159,6 +159,7 @@ static const char *exception_name(u64 vector)
 }
 
 extern int poternx_user_fault(u64 cr2, u64 error);
+extern void poternx_timer_preempt(regs_t *regs);
 
 static void exception_handler(regs_t *regs)
 {
@@ -190,6 +191,7 @@ void isr_dispatch(regs_t *regs)
         switch (irq) {
         case 0:
             pit_irq();
+            poternx_timer_preempt(regs);
             break;
         case 1:
             keyboard_irq();

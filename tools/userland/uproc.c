@@ -3,6 +3,7 @@
 
 static int g_value = 5;
 static volatile int g_sig_seen;
+static volatile unsigned long g_spin;
 
 static void proc_sig_handler(int signo, void *info, void *ctx)
 {
@@ -367,6 +368,54 @@ void _start(void)
         got = uwait4(pid, &st);
         if (got != pid || (st & 0x7f) != 11) fail("segv death status");
         uputs("signals: segv death ok\n");
+    }
+
+    /* Timer preemption: the child writes to a shared file while the
+     * parent spins in ring 3 without any syscall. Under the old
+     * cooperative scheduler the parent's byte would land first; with
+     * preemption the child gets timer slices and its bytes lead. */
+    {
+        int pfd = uopen("/preempt.txt", O_WRONLY | O_CREAT | O_TRUNC);
+        if (pfd < 0) fail("preempt file create");
+        uclose(pfd);
+        pid = ufork();
+        if (pid < 0) fail("fork preempt child");
+        if (pid == 0) {
+            int cfd = uopen("/preempt.txt", O_WRONLY | O_APPEND);
+            if (cfd < 0) uexit(61);
+            for (int i = 0; i < 50; i++) {
+                if (uwrite(cfd, "c", 1) != 1) uexit(62);
+                for (volatile int s = 0; s < 2000; s++) {
+                    g_spin += (unsigned long)s;
+                }
+            }
+            uclose(cfd);
+            uexit(0);
+        }
+        for (volatile unsigned long i = 0; i < 60000000UL; i++) {
+            g_spin += i;
+        }
+        pfd = uopen("/preempt.txt", O_WRONLY | O_APPEND);
+        if (pfd < 0) fail("preempt parent open");
+        if (uwrite(pfd, "P", 1) != 1) fail("preempt parent write");
+        uclose(pfd);
+        got = uwait4(pid, &st);
+        if (got != pid || status_code(st) != 0) fail("preempt child wait");
+
+        char content[64];
+        int rfd = uopen("/preempt.txt", O_RDONLY);
+        if (rfd < 0) fail("preempt read open");
+        i64 n = uread(rfd, content, sizeof(content));
+        uclose(rfd);
+        uunlink("/preempt.txt");
+        int cs = 0;
+        for (i64 i = 0; i < n; i++) {
+            if (content[i] == 'c') cs++;
+        }
+        if (n != 51 || cs != 50 || content[0] != 'c' || content[50] != 'P') {
+            fail("preemption interleave");
+        }
+        uputs("sched: timer preemption ok\n");
     }
 
     uputs("process model ok\n");

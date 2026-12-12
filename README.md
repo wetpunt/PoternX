@@ -49,8 +49,9 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   License instead of the previous restrictive terms.
 - **Real process model.** `fork(57)`, `execve(59)`, `wait4(61)` and `pipe(22)`
   work with per-process 2 MiB address windows, per-process fd/socket tables and
-  refcounted open-file descriptions. The scheduler is cooperative and
-  restart-safe: blocking syscalls re-run from `return_rip - 2`.
+  refcounted open-file descriptions. Blocking syscalls are restart-safe
+  (they re-run from `return_rip - 2`), and since batch 10 the PIT timer
+  also preempts ring-3 execution round-robin (10 ms slices).
 - **ABI batch 3.** `mmap`, `munmap`, `mprotect`, `poll`, `select`, `dup`,
   `dup2`, uid/gid/ppid/tid stubs, `arch_prctl`, `set_tid_address`,
   `set_robust_list` and `rseq`.
@@ -93,6 +94,10 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   write to a shared page faults in a private copy (`CR0.WP` makes kernel
   `copy_to_user` writes take the same path). Unresolvable ring-3 faults
   kill the process with `SIGSEGV` instead of panicking the kernel.
+- **Preemptible scheduler (main, after 1.3).** The PIT timer preempts
+  ring-3 execution on a 10 ms round-robin slice by swapping the interrupt
+  frame; syscalls are never interrupted mid-flight, so restartable
+  blocking syscalls keep working unchanged.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -106,7 +111,7 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   and a v2 snapshot is migrated automatically.
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend.
-- **Verified offline.** `make test` reports 110 checks, 0 failures, and
+- **Verified offline.** `make test` reports 111 checks, 0 failures, and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -431,10 +436,11 @@ range 16-19 is rejected). `poll` and
 with a peek helper, timeouts wait in 10 ms PIT slices, and TCP/UDP sockets
 report readiness from their pending segments.
 
-The process model is cooperative (round-robin, no preemption). `fork` allocates
-a private 2 MiB physical window, copies the parent image into it, builds a CR3
-that maps the window at the same virtual address, and shares open-file
-descriptions by bumping their reference counts. `execve` resolves an embedded
+The process model is round-robin: blocking syscalls park the process and
+restart later, and a 100 Hz PIT timer preempts ring-3 code between syscalls
+(a process inside a syscall always finishes it first). `fork` shares the
+parent's 2 MiB window frames copy-on-write (see above) and bumps the
+reference counts of shared open-file descriptions. `execve` resolves an embedded
 image by name, reloads it into the caller's window and resumes at its entry
 with a fresh stack. `wait4` sleeps until a child becomes a zombie and returns
 its `WEXITSTATUS`-encoded status. Pipes are 4 KiB in-kernel ring buffers:

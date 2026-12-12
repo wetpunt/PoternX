@@ -5,6 +5,7 @@
 #include "ata.h"
 #include "io.h"
 #include "pit.h"
+#include "idt.h"
 #include "pmm.h"
 #include "rtc.h"
 #include "string.h"
@@ -3284,6 +3285,55 @@ static void proc_wake_all(void)
             g_procs[i].state = PROC_READY;
         }
     }
+}
+
+/* Timer preemption (batch 10): called from the PIT IRQ with the
+ * interrupted frame. Only ring-3 execution is preempted — a process in
+ * a (possibly blocking) syscall finishes it cooperatively. The frame
+ * is swapped in place and the usual iretq resumes the next process;
+ * the preempted one keeps its exact RIP (unlike a blocked syscall,
+ * which restarts at return_rip - 2). */
+void poternx_timer_preempt(regs_t *regs)
+{
+    user_proc_t *p = g_current;
+    if (!p || p->state != PROC_RUNNING) return;
+    if ((regs->cs & 3) != 3) return;
+
+    int any_ready = 0;
+    for (int i = 0; i < PROC_MAX; i++) {
+        if (&g_procs[i] != p && g_procs[i].state == PROC_READY) {
+            any_ready = 1;
+            break;
+        }
+    }
+    if (!any_ready) return;
+
+    memcpy(&p->regs, regs, sizeof(p->regs));
+    p->user_rsp = regs->rsp;
+    p->user_rip = regs->rip;
+    p->user_rflags = regs->rflags;
+    p->state = PROC_READY;
+
+    user_proc_t *next = 0;
+    int pi = (int)(p - g_procs);
+    for (int k = 1; k < PROC_MAX; k++) {
+        user_proc_t *q = &g_procs[(pi + k) % PROC_MAX];
+        if (q->state == PROC_READY) { next = q; break; }
+    }
+    if (!next) {
+        p->state = PROC_RUNNING;
+        return;
+    }
+
+    next->state = PROC_RUNNING;
+    g_current = next;
+    write_cr3(next->cr3);
+    wrmsr(MSR_FS_BASE, next->fs_base);
+    memcpy(regs, &next->regs, sizeof(next->regs));
+    regs->rip = next->user_rip;
+    regs->rflags = next->user_rflags;
+    regs->rsp = next->user_rsp;
+    /* cs/ss already hold the user selectors from the interrupted frame */
 }
 
 /* Never returns: resumes `next` in ring 3. */
