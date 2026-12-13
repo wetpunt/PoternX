@@ -193,6 +193,17 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   (boot-protocol keyboard via SET_PROTOCOL). The twelfth regression
   boot attaches `usb-kbd` and `usb-tablet` to EHCI and types/moves
   over QMP.
+- **xHCI USB 3 host controller, HID (main, after 1.3).** A third
+  polled host driver finds an xHCI controller by PCI class
+  0x0C0330 (e.g. QEMU's `qemu-xhci`), halts/resets it, and programs
+  a DCBAA, command ring and event ring; ports are reset, slots are
+  enabled and addressed, and interrupt endpoints are configured
+  with input/output contexts. Commands and transfers complete
+  through transfer/command-completion events harvested by polling
+  the event ring (interrupts stay disabled), and HID reports feed
+  the same shared keyboard/pointer queues as UHCI/EHCI. The
+  thirteenth regression boot attaches `usb-kbd` and `usb-tablet`
+  to xHCI and types/moves over QMP.
 - **DHCP client (main, after 1.3).** IPv4 configuration (address,
   mask, gateway, DNS) lives in one `net_config` module instead of
   per-driver macros; it boots with the QEMU defaults
@@ -236,8 +247,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
-- **Verified offline.** `make test` reports 167 checks, 0 failures
-  (164 without OVMF, which skips the UEFI boot), and
+- **Verified offline.** `make test` reports 173 checks, 0 failures
+  (170 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 

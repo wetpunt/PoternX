@@ -27,6 +27,7 @@
 #include "fatfs.h"
 #include "ext2fs.h"
 #include "ehci.h"
+#include "xhci.h"
 #include "version.h"
 
 #define LINE_MAX 128
@@ -658,6 +659,7 @@ void shell_execute_line(char *line)
     } else if (!strcmp(cmd, "usb")) {
         usb_print_status();
         ehci_print_status();
+        xhci_print_status();
     } else if (!strcmp(cmd, "fat")) {
         fatfs_list(argc > 1 ? argv[1] : 0);
     } else if (!strcmp(cmd, "fatcat")) {

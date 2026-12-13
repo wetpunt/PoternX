@@ -139,10 +139,13 @@ static efi_exit_bs_fn bs_exit_bs(void) { return *(efi_exit_bs_fn *)((u8 *)s_bs +
 static efi_watchdog_fn bs_watchdog(void) { return *(efi_watchdog_fn *)((u8 *)s_bs + 256); }
 static efi_locate_proto_fn bs_locate_proto(void) { return *(efi_locate_proto_fn *)((u8 *)s_bs + 320); }
 
+static u64 s_last_alloc_status;
+
 static u64 bs_alloc(u32 alloc_type, u32 mem_type, u64 pages, u64 addr)
 {
     u64 a = addr;
     u64 st = bs_alloc_pages()(alloc_type, mem_type, pages, &a);
+    s_last_alloc_status = st;
     return st == EFI_SUCCESS ? a : 0;
 }
 
@@ -322,7 +325,7 @@ u64 efi_main(void *image_handle, efi_system_table_t *st)
     }
     kernel_addr = bs_alloc(ALLOC_ADDRESS, MEM_LOADER_CODE, kernel_pages, KERNEL_PHYS);
     if (!kernel_addr) {
-        return fail("allocating kernel at 0x100000 from UEFI", 0x800000000000000EULL);
+        return fail("allocating kernel at 0x100000 from UEFI", s_last_alloc_status);
     }
     memset((void *)(uintptr_t)kernel_addr, 0, (size_t)(kernel_pages * 4096ULL));
     memcpy((void *)(uintptr_t)kernel_addr, poternx_kernel_bin, POTERNX_KERNEL_BIN_SIZE);

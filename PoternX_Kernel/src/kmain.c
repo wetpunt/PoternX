@@ -3,6 +3,7 @@
 #include "ac97.h"
 #include "usb.h"
 #include "ehci.h"
+#include "xhci.h"
 #include "ahci.h"
 #include "nvme.h"
 #include "bootinfo.h"
@@ -139,6 +140,7 @@ void kmain(pot_bootinfo_t *bi)
                                         the snapshot disk (fallback) */
 
     ehci_init();                     /* high-speed USB, same place */
+    xhci_init();                     /* xHCI HID endpoints, same place */
 
     {
         int rc = userfs_load();

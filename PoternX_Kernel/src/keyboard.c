@@ -2,6 +2,7 @@
 #include "io.h"
 #include "usb.h"
 #include "ehci.h"
+#include "xhci.h"
 
 #define KBD_BUF_SIZE 256
 
@@ -174,6 +175,7 @@ int keyboard_poll_event(void)
      * (and later, when the GUI is not running). */
     usb_hid_poll();
     ehci_hid_poll();
+    xhci_hid_poll();
     irq_disable();
     if (kbd_count == 0) {
         irq_enable();

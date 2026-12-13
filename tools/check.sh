@@ -469,6 +469,38 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Thirteenth boot: xHCI HID keyboard + tablet. A qemu-xhci controller
+# carries usb-kbd and usb-tablet on explicit ports; the kernel's
+# polled xHCI driver resets the ports, runs Enable Slot / Address
+# Device / Configure Endpoint commands, polls command and transfer
+# events off the event ring, and harvests interrupt reports into
+# the same shared queues, so QMP-typed keys execute shell commands
+# and QMP tablet reports show up in `usb` status.
+LOG13=build/serial13.log
+QMP13=build/qmp13.sock
+rm -f "$LOG13" "$QMP13"
+qemu-system-x86_64 -machine pc -smp 1 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -device qemu-xhci,id=xhci0 \
+  -device usb-kbd,bus=xhci0.0,port=1 \
+  -device usb-tablet,bus=xhci0.0,port=2 \
+  -qmp unix:"$QMP13",server,nowait \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG13" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu13.out 2>&1 &
+QPID=$!
+sleep 8
+send_cmd "usb"
+python3 tools/qmp_keys.py "$QMP13" $'net\n'
+sleep 1
+python3 tools/qmp_input.py "$QMP13" 16384 8192 >/dev/null 2>&1
+sleep 1
+send_cmd "usb"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -517,6 +549,10 @@ if [ ! -s "$LOG11" ]; then
 fi
 if [ ! -s "$LOG12" ]; then
   echo "FAIL: no serial output on EHCI HID boot"
+  exit 1
+fi
+if [ ! -s "$LOG13" ]; then
+  echo "FAIL: no serial output on xHCI HID boot"
   exit 1
 fi
 
@@ -695,6 +731,12 @@ expect "last x=16384 y=8192"          "EHCI HID absolute report" "$LOG12"
 expect "last key=40"                  "EHCI HID keyboard reports consumed" "$LOG12"
 expect "net     : PCI 1af4:"          "EHCI HID-typed shell command executes" "$LOG12"
 expect "usb: no UHCI controller"      "EHCI-only boot has no UHCI" "$LOG12"
+expect "xhci: HID keyboard ready"     "xHCI HID keyboard enumerated" "$LOG13"
+expect "xhci: HID pointer ready"      "xHCI HID pointer enumerated" "$LOG13"
+expect "last x=16384 y=8192"          "xHCI HID absolute report" "$LOG13"
+expect "last key=40"                  "xHCI HID keyboard reports consumed" "$LOG13"
+expect "net     : PCI 1af4:"          "xHCI HID-typed shell command executes" "$LOG13"
+expect "ehci: no EHCI controller"     "xHCI-only boot has no EHCI" "$LOG13"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"
