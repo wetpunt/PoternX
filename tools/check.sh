@@ -294,6 +294,7 @@ send_cmd "smp"
 send_cmd "sound"
 send_cmd "sound 880 300"
 send_cmd "runelf abi"
+sleep 2
 python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
 sleep 0.3
 kill $QPID 2>/dev/null
@@ -347,6 +348,40 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Ninth boot: EHCI high-speed USB mass storage. A usb-ehci controller
+# carries a usb-storage copy of the boot disk; the kernel's polled
+# EHCI driver enumerates the high-speed device, speaks BOT over the
+# async schedule, and userfs picks it as the snapshot store (below
+# NVMe/AHCI, above UHCI-USB/ATA PIO), so write/savefs/loadfs and the
+# FAT32 volume round-trip through high-speed bulk transfers here.
+LOG9=build/serial9.log
+EHCIIMG=build/ehci.img
+rm -f "$LOG9"
+cp "$IMG" "$EHCIIMG"
+qemu-system-x86_64 -machine pc -smp 1 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -device usb-ehci,id=ehci0 \
+  -drive file="$EHCIIMG",format=raw,if=none,id=ehcid0 \
+  -device usb-storage,bus=ehci0.0,port=1,drive=ehcid0 \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG9" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu9.out 2>&1 &
+QPID=$!
+sleep 8
+send_cmd "usb"
+send_cmd "write ehfile.txt from-ehci"
+send_cmd "savefs"
+send_cmd "loadfs"
+send_cmd "cat ehfile.txt"
+send_cmd "fatwrite eftest.txt ehci-fat-data"
+send_cmd "fatcat eftest.txt"
+send_cmd "fatrm eftest.txt"
+sleep 4
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -379,6 +414,10 @@ if [ ! -s "$LOG7" ]; then
 fi
 if [ ! -s "$LOG8" ]; then
   echo "FAIL: no serial output on USB boot"
+  exit 1
+fi
+if [ ! -s "$LOG9" ]; then
+  echo "FAIL: no serial output on EHCI boot"
   exit 1
 fi
 
@@ -536,6 +575,13 @@ expect "hello from fat32"             "FAT cat baked file" "$LOG8"
 expect "fatwrite: wrote 9 bytes to test.txt" "FAT write creates file" "$LOG8"
 expect "hello-fatpoternx>"            "FAT cat written file" "$LOG8"
 expect "fatrm: removed test.txt"      "FAT remove frees file" "$LOG8"
+expect "ehci: EHCI mass storage ready" "EHCI enumeration + BOT ready" "$LOG9"
+expect "ehci: mass storage"           "shell usb EHCI status" "$LOG9"
+expect "userfs restored from previous snapshot" "loadfs over EHCI" "$LOG9"
+expect "from-ehci"                    "EHCI write/save/loadfs round-trip" "$LOG9"
+expect "fatwrite: wrote 13 bytes to eftest.txt" "FAT write over EHCI disk" "$LOG9"
+expect "ehci-fat-datapoternx>"        "FAT cat over EHCI disk" "$LOG9"
+expect "fatrm: removed eftest.txt"    "FAT remove over EHCI disk" "$LOG9"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"

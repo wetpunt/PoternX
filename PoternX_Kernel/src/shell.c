@@ -25,6 +25,7 @@
 #include "net_config.h"
 #include "net_dhcp.h"
 #include "fatfs.h"
+#include "ehci.h"
 #include "version.h"
 
 #define LINE_MAX 128
@@ -653,6 +654,7 @@ void shell_execute_line(char *line)
         cmd_sound(argv, argc);
     } else if (!strcmp(cmd, "usb")) {
         usb_print_status();
+        ehci_print_status();
     } else if (!strcmp(cmd, "fat")) {
         fatfs_list(argc > 1 ? argv[1] : 0);
     } else if (!strcmp(cmd, "fatcat")) {

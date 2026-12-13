@@ -117,7 +117,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **NVMe driver (main, after 1.3).** A polled NVMe driver (PCI class
   `0x010802`) brings up one admin and one I/O queue pair and serves the
   snapshot disk with Read/Write commands (PRP1/PRP2/PRP-list, up to 128
-  sectors per command). Disk priority is NVMe, then AHCI, then ATA PIO;
+  sectors per command). Disk priority is NVMe, then AHCI, then EHCI and
+  UHCI USB storage, then ATA PIO;
   a fourth `check.sh` boot proves the NVMe round-trip the same way.
 - **UEFI boot (main, after 1.3).** `make uefi` builds a GPT disk whose
   FAT16 ESP (`tools/mkesp.py`) holds `BOOTX64.EFI`, a clang/lld PE
@@ -166,6 +167,18 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   The regression test's eighth boot attaches a `usb-storage` image and
   a tablet pinned to explicit ports, round-trips a file through BOT
   and injects an absolute pointer report over QMP.
+- **EHCI high-speed USB storage (main, after 1.3).** A second polled
+  host driver finds an EHCI controller by PCI class 0x0C0320, resets
+  it, builds a static MMIO async schedule (control + bulk-in/out QHs,
+  32-byte-aligned qTDs), detects high-speed ports (companion-owned
+  ports are skipped), enumerates at 64-byte control packets and
+  speaks BOT in chunks of up to 2048 bytes, synchronised through the
+  IOC interrupt-status bit. userfs prefers the EHCI disk below
+  NVMe/AHCI and above UHCI-USB/ATA PIO (and `fatfs` shares the
+  dispatch), and the `usb` shell command reports it alongside UHCI.
+  The ninth regression boot attaches a `usb-storage` image to EHCI
+  and round-trips both userfs and FAT32 files through it. HID stays
+  on UHCI for now.
 - **DHCP client (main, after 1.3).** IPv4 configuration (address,
   mask, gateway, DNS) lives in one `net_config` module instead of
   per-driver macros; it boots with the QEMU defaults
@@ -199,8 +212,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
-- **Verified offline.** `make test` reports 146 checks, 0 failures
-  (143 without OVMF, which skips the UEFI boot), and
+- **Verified offline.** `make test` reports 153 checks, 0 failures
+  (150 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -404,7 +417,7 @@ stat <f>          cd [path]         pwd
 savefs / loadfs   commit / undo userfs snapshot
 smp               list CPUs, IPI probe
 sound [hz] [ms]   AC97 status / play tone
-usb               USB UHCI / mass-storage status
+usb               USB UHCI/EHCI mass-storage status
 halt              poweroff / quit
 ```
 
