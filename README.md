@@ -184,8 +184,15 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   NVMe/AHCI and above UHCI-USB/ATA PIO (and `fatfs` shares the
   dispatch), and the `usb` shell command reports it alongside UHCI.
   The ninth regression boot attaches a `usb-storage` image to EHCI
-  and round-trips both userfs and FAT32 files through it. HID stays
-  on UHCI for now.
+  and round-trips both userfs and FAT32 files through it. The same
+  driver also claims HID devices: high-speed keyboards and tablets
+  at root ports (and full-speed devices behind a hub, via the hub
+  address/port split fields) are polled through interrupt endpoints
+  on a static periodic frame-list schedule, harvested into the
+  shared keyboard/pointer queues exactly like the UHCI devices
+  (boot-protocol keyboard via SET_PROTOCOL). The twelfth regression
+  boot attaches `usb-kbd` and `usb-tablet` to EHCI and types/moves
+  over QMP.
 - **DHCP client (main, after 1.3).** IPv4 configuration (address,
   mask, gateway, DNS) lives in one `net_config` module instead of
   per-driver macros; it boots with the QEMU defaults
@@ -229,8 +236,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
-- **Verified offline.** `make test` reports 161 checks, 0 failures
-  (158 without OVMF, which skips the UEFI boot), and
+- **Verified offline.** `make test` reports 167 checks, 0 failures
+  (164 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 

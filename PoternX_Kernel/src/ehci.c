@@ -4,6 +4,8 @@
 #include "pci.h"
 #include "pit.h"
 #include "string.h"
+#include "keyboard.h"
+#include "mouse.h"
 
 /* EHCI operational registers (BAR + CAPLENGTH). */
 #define E_CMD       0x00u
@@ -18,6 +20,7 @@
 
 #define CMD_RS      (1u << 0)
 #define CMD_HCRESET (1u << 1)
+#define CMD_PSE     (1u << 4)
 #define CMD_ASE     (1u << 5)
 #define CMD_IAAD    (1u << 6)
 
@@ -50,12 +53,19 @@
 #define Q_TYPE_QH       (1u << 1)
 #define LINK_T          1u
 
+#define QH_SPEED_FS     (0u << 12)
+#define QH_SPEED_LS     (1u << 12)
 #define QH_SPEED_HS     (2u << 12)
 #define QH_HEAD         (1u << 15)
 #define QH_MAXPKT(m)    ((u32)(m) << 16)
+#define QH_MULT(m)      ((u32)(m) << 30)
+#define QH_SMASK        0x000000FFu
+#define QH_CMASK        0x0000FF00u
+#define QH_HUBADDR(a)   ((u32)(a) << 16)
+#define QH_HUBPORT(p)   ((u32)(p) << 24)
 
 #define BOT_CHUNK_SECTORS 4u
-#define QTD_POOL        6
+#define QTD_POOL        8
 
 /* Queue element transfer descriptor (EHCI 3.5). The first 32 bytes
  * are the hardware-visible part; the remaining fields are the
@@ -91,7 +101,8 @@ static int s_have_ctrl;
 static int s_ready;
 
 static u8 s_addr;
-static u16 s_vid, s_pid;
+static u16 s_vid, s_pid;        /* last enumerated device (scratch) */
+static u16 s_mvid, s_mpid;      /* claimed mass-storage device */
 static u16 s_ep0max;
 static u8 s_bulk_in_ep, s_bulk_out_ep;
 static u16 s_bulk_in_max, s_bulk_out_max;
@@ -102,6 +113,27 @@ static u32 s_sectsize;
 static char s_vendor[9];
 static char s_product[17];
 
+/* HID state (periodic interrupt QHs). High-speed devices are
+ * claimed at root ports; full/low-speed ones sit behind a hub (the
+ * QH then carries the hub address/port for split transactions).
+ * The periodic frame list chains kbd -> pointer -> terminate. */
+static u8 s_next_addr;
+static u32 s_framelist[1024] __attribute__((aligned(4096)));
+static ehci_qh_t s_kbd_qh __attribute__((aligned(128)));
+static ehci_qh_t s_ptr_qh __attribute__((aligned(128)));
+static int s_periodic_on;
+static u8 s_kbd_addr, s_kbd_ep;
+static u16 s_kbd_max, s_kbd_vid, s_kbd_pid;
+static u32 s_kbd_reports;
+static int s_kbd_ready;
+static u8 s_ptr_addr, s_ptr_ep;
+static u16 s_ptr_max, s_ptr_vid, s_ptr_pid;
+static u32 s_ptr_reports;
+static u32 s_ptr_x, s_ptr_y, s_ptr_buttons;
+static int s_ptr_ready;
+static u8 s_kbd_report[64] __attribute__((aligned(4096)));
+static u8 s_ptr_report[64] __attribute__((aligned(4096)));
+
 static ehci_qh_t s_head_qh __attribute__((aligned(128)));
 static ehci_qh_t s_ctrl_qh __attribute__((aligned(128)));
 static ehci_qh_t s_out_qh __attribute__((aligned(128)));
@@ -111,6 +143,8 @@ static ehci_qtd_t s_qtd[QTD_POOL] __attribute__((aligned(64)));
 #define SLOT_CTRL  0   /* control uses slots 0..2 */
 #define SLOT_OUT   3
 #define SLOT_IN    4
+#define SLOT_KBD   5   /* periodic HID qTDs */
+#define SLOT_PTR   6
 
 /* Dma buffers on their own pages: a transfer never crosses a page
  * boundary the page-pointer walk did not plan for. */
@@ -265,6 +299,98 @@ static void qh_set_addr(volatile ehci_qh_t *qh, u8 addr)
 static void qh_set_maxpkt(volatile ehci_qh_t *qh, u16 maxpkt)
 {
     qh->info1 = (qh->info1 & ~QH_MAXPKT(0xFFFFu)) | QH_MAXPKT(maxpkt);
+}
+
+/* ---- periodic HID (interrupt endpoints) ---- */
+
+/* Periodic QHs poll their endpoint once per frame-list visit. The
+ * device speed and (for full-speed devices behind a hub) the hub
+ * address/port go into the QH so real hardware issues split
+ * transactions through the hub TT; the data-toggle-control bit
+ * stays clear, leaving the toggle with the host controller. */
+static void periodic_qh_setup(volatile ehci_qh_t *qh, u8 addr, u8 ep,
+                              u16 maxpkt, u32 speed,
+                              u8 hubaddr, u8 hubport)
+{
+    qh_setup(qh, addr, ep, maxpkt);
+    qh->info1 = (qh->info1 & ~(3u << 12)) | speed;
+    qh->info2 = QH_MULT(1) | QH_SMASK | QH_CMASK |
+                QH_HUBADDR(hubaddr) | QH_HUBPORT(hubport);
+}
+
+/* (Re-)prime a periodic QH with one IN qTD against `report`. */
+static void hid_rearm(volatile ehci_qh_t *qh, int slot, u8 *report,
+                      u16 maxlen)
+{
+    u32 qphys = qtd_build(slot, PID_IN, phys(report), maxlen, 0);
+    s_qtd[slot].next = LINK_T;
+    qh->current = 0;
+    qh->ov_next = qphys;
+    qh->ov_alt = LINK_T;
+    qh->ov_token = s_qtd[slot].token;
+    for (int i = 0; i < 5; i++) {
+        qh->ov_buf[i] = s_qtd[slot].buf[i];
+        qh->ov_buf_hi[i] = 0;
+    }
+    __asm__ volatile("" ::: "memory");
+}
+
+/* Chain the claimed periodic QHs into every frame-list entry and
+ * start the periodic schedule. Called once per HID claim. */
+static void periodic_link(void)
+{
+    u32 first = LINK_T;
+
+    if (s_kbd_ready) {
+        s_kbd_qh.next = s_ptr_ready ? (phys(&s_ptr_qh) | Q_TYPE_QH)
+                                    : LINK_T;
+        first = phys(&s_kbd_qh) | Q_TYPE_QH;
+    }
+    if (s_ptr_ready) {
+        s_ptr_qh.next = LINK_T;
+        if (!s_kbd_ready) first = phys(&s_ptr_qh) | Q_TYPE_QH;
+    }
+    for (int i = 0; i < 1024; i++) s_framelist[i] = first;
+    __asm__ volatile("" ::: "memory");
+    if (!s_periodic_on) {
+        reg_wr(E_CMD, reg_rd(E_CMD) | CMD_PSE);
+        s_periodic_on = 1;
+    }
+}
+
+int ehci_hid_poll(void)
+{
+    int consumed = 0;
+
+    if (s_kbd_ready) {
+        u32 tok = s_kbd_qh.ov_token;
+        if (!(tok & QTD_ACTIVE)) {       /* a report landed (or error) */
+            u32 len = (u32)s_kbd_max - QTD_LENGTH(tok);
+            if (!(tok & QTD_ERR_MASK) && len >= 8) {
+                keyboard_usb_report(s_kbd_report);
+                s_kbd_reports++;
+                consumed = 1;
+            }
+            hid_rearm(&s_kbd_qh, SLOT_KBD, s_kbd_report, s_kbd_max);
+        }
+    }
+    if (s_ptr_ready) {
+        u32 tok = s_ptr_qh.ov_token;
+        if (!(tok & QTD_ACTIVE)) {
+            u32 len = (u32)s_ptr_max - QTD_LENGTH(tok);
+            if (!(tok & QTD_ERR_MASK) && len >= 5) {
+                s_ptr_x = rd16le(s_ptr_report + 1);
+                s_ptr_y = rd16le(s_ptr_report + 3);
+                s_ptr_buttons = s_ptr_report[0] & 7u;
+                i32 wheel = len >= 6 ? (i32)(i8)s_ptr_report[5] : 0;
+                s_ptr_reports++;
+                mouse_set_absolute(s_ptr_x, s_ptr_y, s_ptr_buttons, wheel);
+                consumed = 1;
+            }
+            hid_rearm(&s_ptr_qh, SLOT_PTR, s_ptr_report, s_ptr_max);
+        }
+    }
+    return consumed;
 }
 
 /* ---- control transfers ---- */
@@ -464,13 +590,31 @@ void ehci_print_status(void)
         kputs("ehci: no EHCI controller\n");
         return;
     }
-    if (!s_ready) {
+    if (!s_ready && !s_kbd_ready && !s_ptr_ready) {
         kputs("ehci: EHCI controller present, no device\n");
         return;
     }
-    kprintf("ehci: mass storage %#x:%04x \"%s %s\", %llu sectors x %u B\n",
-            (unsigned)s_vid, (unsigned)s_pid, s_vendor, s_product,
-            (unsigned long long)s_sectors, (unsigned)s_sectsize);
+    if (s_ready) {
+        kprintf("ehci: mass storage %#x:%04x \"%s %s\", %llu sectors x %u B\n",
+                (unsigned)s_mvid, (unsigned)s_mpid, s_vendor, s_product,
+                (unsigned long long)s_sectors, (unsigned)s_sectsize);
+    }
+    if (s_ptr_ready) {
+        ehci_hid_poll();
+        kprintf("ehci: HID pointer %#x:%04x addr %u, %u report(s), "
+                "last x=%u y=%u buttons=%u\n",
+                (unsigned)s_ptr_vid, (unsigned)s_ptr_pid, s_ptr_addr,
+                (unsigned)s_ptr_reports, (unsigned)s_ptr_x,
+                (unsigned)s_ptr_y, (unsigned)s_ptr_buttons);
+    }
+    if (s_kbd_ready) {
+        ehci_hid_poll();
+        kprintf("ehci: HID keyboard %#x:%04x addr %u, %u report(s), "
+                "last key=%u\n",
+                (unsigned)s_kbd_vid, (unsigned)s_kbd_pid, s_kbd_addr,
+                (unsigned)s_kbd_reports,
+                (unsigned)keyboard_usb_last_key());
+    }
 }
 
 /* ---- enumeration ----------------------------------------------------- */
@@ -492,6 +636,12 @@ static int port_reset_hs(int n)
     reg_wr(E_PORTSC(n), sc & ~PORT_RESET);
     pit_sleep_ms(10);
 
+    /* A full/low-speed device idles in J state. QEMU never sets the
+     * port-enable bit for those on an EHCI root port (and its device
+     * lookup requires it), so claim them only behind a hub; do not
+     * burn the full enable timeout here. */
+    if (PORT_USB11(reg_rd(E_PORTSC(n)))) return 0;
+
     u64 deadline = pit_ticks() + 500;
     do {
         sc = reg_rd(E_PORTSC(n));
@@ -500,15 +650,28 @@ static int port_reset_hs(int n)
     return !PORT_USB11(sc);                  /* HS device enabled */
 }
 
-/* Enumerate the (assumed high-speed) device on a port and assign it
- * `addr`. Returns 1 when a mass-storage device became ready. */
-static int enumerate_port(int n)
-{
-    if (!port_reset_hs(n)) return 0;
-    pit_sleep_ms(20);
+static u8 s_hub_addr;
+static u32 s_hub_speed;
 
+/* Point a QH at a device speed (and TT hub location when behind a
+ * hub; root-port devices pass hubaddr 0). */
+static void qh_set_speed_hub(volatile ehci_qh_t *qh, u32 speed,
+                             u8 hubaddr, u8 hubport)
+{
+    qh->info1 = (qh->info1 & ~(3u << 12)) | speed;
+    qh->info2 = QH_HUBADDR(hubaddr) | QH_HUBPORT(hubport);
+}
+
+/* Enumerate the device sitting at the default address (its port has
+ * just been reset), assign it the next bus address, and claim it by
+ * class: mass storage (1), HID pointer (2), HID keyboard (4), hub
+ * (8, downstream ports handled by the caller). `speed`/`hubaddr`/
+ * `hubport` describe the QH programming for this device. */
+static int enumerate_device(u32 speed, u8 hubaddr, u8 hubport)
+{
     /* Default-address probe: learn the control endpoint packet size. */
     qh_setup(&s_ctrl_qh, 0, 0, 8);
+    qh_set_speed_hub(&s_ctrl_qh, speed, hubaddr, hubport);
     s_ctrl_qh.next = phys(&s_out_qh) | Q_TYPE_QH;
     if (get_desc(0, 8, 1, 0, s_data, 8) != 0) return 0;
     u16 ep0max = s_data[7];
@@ -517,7 +680,8 @@ static int enumerate_port(int n)
     qh_set_maxpkt(&s_ctrl_qh, ep0max);
 
     /* Assign our address, then read the full descriptors. */
-    const u8 addr = 5;
+    u8 addr = ++s_next_addr;
+    if (!addr || addr == 0x7F) return 0;
     if (ctrl_xfer(0x00, 5, addr, 0, NULL, 0) != 0) return 0;
     qh_set_addr(&s_ctrl_qh, addr);
     pit_sleep_ms(20);
@@ -525,61 +689,197 @@ static int enumerate_port(int n)
     if (s_data[0] != 18 || s_data[1] != 1) return 0;
     s_vid = rd16le(s_data + 8);
     s_pid = rd16le(s_data + 10);
+    u16 vid = s_vid, pid = s_pid;
+    u8 devclass = s_data[4];
 
     if (get_desc(addr, ep0max, 2, 0, s_data, 9) != 0) return 0;
     u32 total = rd16le(s_data + 2);
     if (total < 9 || total > 4000) return 0;
     if (get_desc(addr, ep0max, 2, 0, s_data, (u16)total) != 0) return 0;
 
-    int is_mass = 0;
-    u8 m_in = 0, m_out = 0;
-    u16 m_inmax = 0, m_outmax = 0;
+    int is_mass = 0, is_hub = (devclass == 0x09), is_ptr = 0, is_kbd = 0;
+    u8 m_in = 0, m_out = 0, p_ep = 0, k_ep = 0, kbd_iface = 0;
+    u16 m_inmax = 0, m_outmax = 0, p_max = 0, k_max = 0;
+    int cur_ptr = 0, cur_kbd = 0;   /* endpoints belong to the last
+                                       interface descriptor seen */
     u32 off = s_data[0];                    /* skip the config header */
     while (off + 2 <= total) {
         u8 dlen = s_data[off];
         u8 dtype = s_data[off + 1];
         if (dlen < 2) break;
         if (dtype == 4 && dlen >= 9) {          /* interface */
+            u8 ifnum = s_data[off + 2];
             u8 cls = s_data[off + 5];
             u8 sub = s_data[off + 6];
+            u8 proto = s_data[off + 7];
             if (cls == 0x08 && sub == 0x06) is_mass = 1;
+            if (cls == 0x09) is_hub = 1;
+            /* Report-protocol HID pointer (class 03, protocol 0) and
+             * boot-protocol HID keyboard (03/01/01), as in usb.c. */
+            cur_ptr = (cls == 0x03 && proto == 0);
+            cur_kbd = (cls == 0x03 && sub == 0x01 && proto == 0x01);
+            if (cur_ptr) is_ptr = 1;
+            if (cur_kbd) { is_kbd = 1; kbd_iface = ifnum; }
         } else if (dtype == 5 && dlen >= 7) {   /* endpoint */
             u8 eaddr = s_data[off + 2];
             u8 attr = s_data[off + 3] & 3;
             u16 maxp = rd16le(s_data + off + 4) & 0x7FF;
-            if (!maxp || attr != 2) continue;   /* bulk only */
-            if (eaddr & 0x80) {
-                m_in = eaddr & 0x0F;
-                m_inmax = maxp;
-            } else {
-                m_out = eaddr & 0x0F;
-                m_outmax = maxp;
+            if (!maxp) continue;
+            if (attr == 2) {                    /* bulk */
+                if (eaddr & 0x80) {
+                    m_in = eaddr & 0x0F;
+                    m_inmax = maxp;
+                } else {
+                    m_out = eaddr & 0x0F;
+                    m_outmax = maxp;
+                }
+            } else if (attr == 3 && (eaddr & 0x80)) {   /* interrupt IN */
+                if (cur_ptr && !p_ep) {
+                    p_ep = eaddr & 0x0F;
+                    p_max = maxp;
+                } else if (cur_kbd && !k_ep) {
+                    k_ep = eaddr & 0x0F;
+                    k_max = maxp;
+                }
             }
         }
         off += dlen;
     }
-    if (!is_mass || !m_in || !m_out) return 0;
+    if ((!is_mass || !m_in || !m_out) && !is_hub &&
+        (!is_ptr || !p_ep) && (!is_kbd || !k_ep))
+        return 0;
 
     if (ctrl_xfer(0x00, 9, s_data[5], 0, NULL, 0) != 0) return 0;
 
-    s_addr = addr;
-    s_bulk_in_ep = m_in;
-    s_bulk_out_ep = m_out;
-    s_bulk_in_max = m_inmax;
-    s_bulk_out_max = m_outmax;
-    s_in_toggle = 0;
-    s_out_toggle = 0;
-    qh_setup(&s_out_qh, addr, m_out, m_outmax);
-    s_out_qh.next = phys(&s_in_qh) | Q_TYPE_QH;
-    qh_setup(&s_in_qh, addr, m_in, m_inmax);
-    s_in_qh.next = phys(&s_head_qh) | Q_TYPE_QH;
+    int found = 0;
+    if (is_mass && m_in && m_out && !s_ready) {
+        s_addr = addr;
+        s_mvid = vid;
+        s_mpid = pid;
+        s_bulk_in_ep = m_in;
+        s_bulk_out_ep = m_out;
+        s_bulk_in_max = m_inmax;
+        s_bulk_out_max = m_outmax;
+        s_in_toggle = 0;
+        s_out_toggle = 0;
+        qh_setup(&s_out_qh, addr, m_out, m_outmax);
+        qh_set_speed_hub(&s_out_qh, speed, hubaddr, hubport);
+        s_out_qh.next = phys(&s_in_qh) | Q_TYPE_QH;
+        qh_setup(&s_in_qh, addr, m_in, m_inmax);
+        qh_set_speed_hub(&s_in_qh, speed, hubaddr, hubport);
+        s_in_qh.next = phys(&s_head_qh) | Q_TYPE_QH;
 
-    if (bot_setup() != 0) return 0;
-    s_ready = 1;
-    kprintf("ehci: EHCI mass storage ready (MMIO %#x, %s %s, %llu sectors)\n",
-            (unsigned)s_mmio, s_vendor, s_product,
-            (unsigned long long)s_sectors);
-    return 1;
+        if (bot_setup() == 0) {
+            s_ready = 1;
+            kprintf("ehci: EHCI mass storage ready (MMIO %#x, %s %s, %llu sectors)\n",
+                    (unsigned)s_mmio, s_vendor, s_product,
+                    (unsigned long long)s_sectors);
+            found |= 1;
+        }
+    }
+    if (is_hub && !s_hub_addr) {
+        s_hub_addr = addr;
+        s_hub_speed = speed;
+        found |= 8;
+    }
+    if (is_ptr && p_ep && !s_ptr_ready) {
+        s_ptr_addr = addr;
+        s_ptr_ep = p_ep;
+        s_ptr_max = p_max > 64 ? 64 : p_max;
+        if (!s_ptr_max) s_ptr_max = 8;
+        s_ptr_vid = vid;
+        s_ptr_pid = pid;
+        periodic_qh_setup(&s_ptr_qh, addr, p_ep, s_ptr_max, speed,
+                          hubaddr, hubport);
+        s_ptr_ready = 1;
+        hid_rearm(&s_ptr_qh, SLOT_PTR, s_ptr_report, s_ptr_max);
+        periodic_link();
+        kprintf("ehci: HID pointer ready (addr %u)\n", addr);
+        found |= 2;
+    }
+    if (is_kbd && k_ep && !s_kbd_ready) {
+        /* Ask for the boot protocol (8-byte reports), as in usb.c. */
+        ctrl_xfer(0x21, 0x0B, 0, kbd_iface, NULL, 0);
+        s_kbd_addr = addr;
+        s_kbd_ep = k_ep;
+        s_kbd_max = k_max > 64 ? 64 : k_max;
+        if (s_kbd_max < 8) s_kbd_max = 8;
+        s_kbd_vid = vid;
+        s_kbd_pid = pid;
+        periodic_qh_setup(&s_kbd_qh, addr, k_ep, s_kbd_max, speed,
+                          hubaddr, hubport);
+        s_kbd_ready = 1;
+        hid_rearm(&s_kbd_qh, SLOT_KBD, s_kbd_report, s_kbd_max);
+        periodic_link();
+        kprintf("ehci: HID keyboard ready (addr %u)\n", addr);
+        found |= 4;
+    }
+    return found;
+}
+
+/* Point the control QH at the hub (its own address/speed) so hub
+ * class requests reach it after a downstream enumeration moved
+ * the control QH to another device. */
+static void ctrl_to_hub(void)
+{
+    qh_set_addr(&s_ctrl_qh, s_hub_addr);
+    qh_set_speed_hub(&s_ctrl_qh, s_hub_speed, 0, 0);
+    s_ctrl_qh.next = phys(&s_out_qh) | Q_TYPE_QH;
+}
+
+/* Enumerate whatever sits behind the claimed hub: power and reset
+ * each downstream port, then enumerate the device on it (usually
+ * full-speed; its QHs carry the hub address/port). */
+static int enumerate_hub_ports(void)
+{
+    int found = 0;
+
+    ctrl_to_hub();
+    if (ctrl_xfer(0xA0, 6, (0x29 << 8), 0, s_data, 64) != 0) return 0;
+    u32 nports = s_data[2];
+    if (!nports || nports > 15) nports = 4;
+
+    for (u32 port = 1; port <= nports; port++) {
+        ctrl_to_hub();
+        if (ctrl_xfer(0xA0, 0, 0, (u16)port, s_data, 4) != 0) continue;
+        u32 status = rd16le(s_data);
+        if (!(status & 0x0001u)) continue;          /* not connected */
+        /* Power the port, reset the device, wait for enable. */
+        ctrl_xfer(0x23, 1, 8, (u16)port, NULL, 0); /* PORT_POWER */
+        ctrl_xfer(0x23, 1, 4, (u16)port, NULL, 0); /* PORT_RESET */
+        pit_sleep_ms(60);
+        u32 speed = QH_SPEED_FS;
+        int enabled = 0;
+        for (int i = 0; i < 20; i++) {
+            ctrl_to_hub();
+            if (ctrl_xfer(0xA0, 0, 0, (u16)port, s_data, 4) != 0) break;
+            status = rd16le(s_data);
+            if (status & 0x0002u) {                 /* PORT_ENABLE */
+                enabled = 1;
+                if (status & 0x0200u) speed = QH_SPEED_LS;
+                else if (status & 0x0400u) speed = QH_SPEED_HS;
+                break;
+            }
+            pit_sleep_ms(10);
+        }
+        if (!enabled) continue;
+        ctrl_xfer(0x23, 1, 20, (u16)port, NULL, 0); /* C_PORT_RESET */
+        pit_sleep_ms(20);
+        found |= enumerate_device(speed, s_hub_addr, (u8)port);
+    }
+    return found;
+}
+
+/* Enumerate the (high-speed) device on one root port; a hub there
+ * fans out to its downstream ports. Returns the claim bitmask. */
+static int enumerate_port(int n)
+{
+    if (!port_reset_hs(n)) return 0;
+    pit_sleep_ms(20);
+
+    int found = enumerate_device(QH_SPEED_HS, 0, 0);
+    if (found & 8) found |= enumerate_hub_ports();
+    return found;
 }
 
 void ehci_init(void)
@@ -622,7 +922,9 @@ void ehci_init(void)
     reg_wr(E_INTR, 0);
     reg_wr(E_FRIDX, 0);
     reg_wr(E_SEG, 0);                           /* all DMA below 4 GiB */
-    reg_wr(E_PERBASE, 0);
+    for (int i = 0; i < 1024; i++) s_framelist[i] = LINK_T;
+    reg_wr(E_PERBASE, phys(s_framelist));       /* periodic schedule off
+                                                   until a HID claim */
 
     memset(&s_head_qh, 0, sizeof(s_head_qh));
     s_head_qh.info1 = QH_HEAD | QH_SPEED_HS;
@@ -651,9 +953,10 @@ void ehci_init(void)
     kprintf("ehci: EHCI controller at %02x:%02x.%x, %u port(s)\n",
             dev.bus, dev.dev, dev.func, (unsigned)nports);
 
-    for (u32 p = 1; p <= nports && !s_ready; p++) {
-        if (enumerate_port((int)p)) break;
+    int found_any = 0;
+    for (u32 p = 1; p <= nports; p++) {
+        if (enumerate_port((int)p)) found_any = 1;
     }
-    if (!s_ready)
-        kputs("ehci: EHCI controller ready, no high-speed device\n");
+    if (!found_any)
+        kputs("ehci: EHCI controller ready, no supported device\n");
 }

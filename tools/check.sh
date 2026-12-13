@@ -437,6 +437,38 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Twelfth boot: EHCI HID keyboard + tablet. A usb-ehci controller
+# carries usb-kbd and usb-tablet on explicit ports; both negotiate
+# high speed (usb_version=2 descriptors) and are claimed at root
+# ports. The kernel polls their interrupt endpoints off a periodic
+# frame-list schedule and feeds the same shared queues as the UHCI
+# devices, so QMP-typed keys execute shell commands and QMP tablet
+# reports show up in `usb` status.
+LOG12=build/serial12.log
+QMP12=build/qmp12.sock
+rm -f "$LOG12" "$QMP12"
+qemu-system-x86_64 -machine pc -smp 1 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -device usb-ehci,id=ehci0 \
+  -device usb-kbd,bus=ehci0.0,port=1 \
+  -device usb-tablet,bus=ehci0.0,port=2 \
+  -qmp unix:"$QMP12",server,nowait \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG12" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu12.out 2>&1 &
+QPID=$!
+sleep 8
+send_cmd "usb"
+python3 tools/qmp_keys.py "$QMP12" $'net\n'
+sleep 1
+python3 tools/qmp_input.py "$QMP12" 16384 8192 >/dev/null 2>&1
+sleep 1
+send_cmd "usb"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -481,6 +513,10 @@ if [ ! -s "$LOG10" ]; then
 fi
 if [ ! -s "$LOG11" ]; then
   echo "FAIL: no serial output on ext2 boot"
+  exit 1
+fi
+if [ ! -s "$LOG12" ]; then
+  echo "FAIL: no serial output on EHCI HID boot"
   exit 1
 fi
 
@@ -653,6 +689,12 @@ expect "hello from ext2"              "ext2 cat baked file" "$LOG11"
 expect "ext2 docs live here"          "ext2 cat subdirectory file" "$LOG11"
 expect "00000000"                     "ext2 indirect file first line" "$LOG11"
 expect "00001399"                     "ext2 indirect file last line" "$LOG11"
+expect "ehci: HID keyboard ready"     "EHCI HID keyboard enumerated" "$LOG12"
+expect "ehci: HID pointer ready"      "EHCI HID pointer enumerated" "$LOG12"
+expect "last x=16384 y=8192"          "EHCI HID absolute report" "$LOG12"
+expect "last key=40"                  "EHCI HID keyboard reports consumed" "$LOG12"
+expect "net     : PCI 1af4:"          "EHCI HID-typed shell command executes" "$LOG12"
+expect "usb: no UHCI controller"      "EHCI-only boot has no UHCI" "$LOG12"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"

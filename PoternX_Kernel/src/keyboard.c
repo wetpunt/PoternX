@@ -1,6 +1,7 @@
 #include "keyboard.h"
 #include "io.h"
 #include "usb.h"
+#include "ehci.h"
 
 #define KBD_BUF_SIZE 256
 
@@ -172,6 +173,7 @@ int keyboard_poll_event(void)
      * report first so the shell sees it even with no PS/2 activity
      * (and later, when the GUI is not running). */
     usb_hid_poll();
+    ehci_hid_poll();
     irq_disable();
     if (kbd_count == 0) {
         irq_enable();
