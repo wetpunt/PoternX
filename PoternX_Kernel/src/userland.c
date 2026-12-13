@@ -811,6 +811,16 @@ static int disk_write_sectors(u32 lba, u16 count, const void *buf)
     return ata_write_sectors(lba, count, buf);
 }
 
+int userfs_disk_read(u32 lba, u16 count, void *buf)
+{
+    return disk_read_sectors(lba, count, buf);
+}
+
+int userfs_disk_write(u32 lba, u16 count, const void *buf)
+{
+    return disk_write_sectors(lba, count, buf);
+}
+
 /* The PIO driver takes at most 255 sectors per command, so a 288-sector
  * v3 slot moves in 128-sector chunks. */
 static int userfs_disk_read_slot(u32 slot, void *buf)

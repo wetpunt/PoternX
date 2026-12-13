@@ -95,6 +95,11 @@ int  userfs_save(void);
 int  userfs_load(void);
 int  userfs_load_previous(void);   /* undo: restore the other slot */
 
+/* Raw snapshot-disk sector access (priority dispatch) for other
+ * kernel consumers such as the FAT driver. */
+int  userfs_disk_read(u32 lba, u16 count, void *buf);
+int  userfs_disk_write(u32 lba, u16 count, const void *buf);
+
 /* Any mutation marks the fs dirty; the shell flushes it after each command. */
 void userfs_mark_dirty(void);
 int  userfs_autosave(void);

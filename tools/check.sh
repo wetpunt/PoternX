@@ -336,6 +336,12 @@ send_cmd "write usbfile.txt from-usb"
 send_cmd "savefs"
 send_cmd "loadfs"
 send_cmd "cat usbfile.txt"
+send_cmd "fat"
+send_cmd "fatcat hello.txt"
+send_cmd "fatwrite test.txt hello-fat"
+send_cmd "fatcat test.txt"
+send_cmd "fatrm test.txt"
+sleep 2
 python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
 sleep 0.3
 kill $QPID 2>/dev/null
@@ -525,6 +531,11 @@ expect "dhcp: offer 10.0.2.15 from 10.0.2.2" "DHCP offer over user-net" "$LOG8"
 expect "dhcp: bound: 10.0.2.15/24 via 10.0.2.2" "DHCP lease applied" "$LOG8"
 expect "userfs restored from previous snapshot" "loadfs over USB" "$LOG8"
 expect "from-usb"                     "USB write/save/loadfs round-trip" "$LOG8"
+expect "HELLO.TXT"                    "FAT volume lists baked file" "$LOG8"
+expect "hello from fat32"             "FAT cat baked file" "$LOG8"
+expect "fatwrite: wrote 9 bytes to test.txt" "FAT write creates file" "$LOG8"
+expect "hello-fatpoternx>"            "FAT cat written file" "$LOG8"
+expect "fatrm: removed test.txt"      "FAT remove frees file" "$LOG8"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"

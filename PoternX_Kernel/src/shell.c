@@ -24,6 +24,7 @@
 #include "net_tcp.h"
 #include "net_config.h"
 #include "net_dhcp.h"
+#include "fatfs.h"
 #include "version.h"
 
 #define LINE_MAX 128
@@ -79,6 +80,10 @@ static void cmd_help(void)
     kputs("  beep [hz] [ms]    tone (AC97 if present, else PC speaker)\n");
     kputs("  sound [hz] [ms]   AC97 status / play tone\n");
     kputs("  usb               USB UHCI / mass-storage status\n");
+    kputs("  fat [path]        list the FAT volume / a directory\n");
+    kputs("  fatcat <path>     print a FAT file\n");
+    kputs("  fatwrite <p> <t>  write text to a FAT file\n");
+    kputs("  fatrm <path>      delete a FAT file\n");
     kputs("  logo / snow       show a little art\n");
     kputs("  gui               framebuffer frame demo (ESC/Q to exit)\n");
     kputs("  runelf [image]    hello info heap writefile cat ls stat rm dir dns http abi\n");
@@ -648,6 +653,32 @@ void shell_execute_line(char *line)
         cmd_sound(argv, argc);
     } else if (!strcmp(cmd, "usb")) {
         usb_print_status();
+    } else if (!strcmp(cmd, "fat")) {
+        fatfs_list(argc > 1 ? argv[1] : 0);
+    } else if (!strcmp(cmd, "fatcat")) {
+        if (argc > 1) fatfs_cat(argv[1]);
+        else kputs("fatcat: usage: fatcat <path>\n");
+    } else if (!strcmp(cmd, "fatwrite")) {
+        static char text[512];
+        int pos = 0;
+        if (argc < 3) {
+            kputs("fatwrite: usage: fatwrite <path> <text...>\n");
+        } else {
+            for (int i = 2; i < argc; i++) {
+                const char *w = argv[i];
+                if (i > 2 && pos < (int)sizeof(text) - 1) text[pos++] = ' ';
+                while (*w && pos < (int)sizeof(text) - 1) text[pos++] = *w++;
+            }
+            text[pos] = 0;
+            if (fatfs_write(argv[1], text, (u32)pos) == 0)
+                kprintf("fatwrite: wrote %u bytes to %s\n",
+                        (unsigned)pos, argv[1]);
+        }
+    } else if (!strcmp(cmd, "fatrm")) {
+        if (argc > 1) {
+            if (fatfs_remove(argv[1]) == 0)
+                kprintf("fatrm: removed %s\n", argv[1]);
+        } else kputs("fatrm: usage: fatrm <path>\n");
     } else if (!strcmp(cmd, "logo")) {
         cmd_logo();
     } else if (!strcmp(cmd, "snow")) {
