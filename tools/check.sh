@@ -409,6 +409,34 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Eleventh boot: read-only ext2 volume. The standard image carries a
+# baked ext2 filesystem (tools/mkext2.py) at EXT2FS_LBA; the kernel's
+# read-only ext2 driver resolves paths through inode/directory walks
+# and streams file bytes over direct + single-indirect blocks, so
+# `ext2` lists / and /docs and `ext2cat` prints the baked files
+# (big.txt exercises the single-indirect pointer).
+LOG11=build/serial11.log
+rm -f "$LOG11"
+qemu-system-x86_64 -machine pc -smp 1 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG11" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu11.out 2>&1 &
+QPID=$!
+sleep 8
+send_cmd "ext2"
+send_cmd "ext2 /docs"
+send_cmd "ext2cat /hello.txt"
+send_cmd "ext2cat /docs/readme.txt"
+send_cmd "ext2cat /big.txt"
+# big.txt is 12600 bytes; the gfx console flushes per character, so
+# give the cat ample time to stream out before quitting.
+sleep 40
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -449,6 +477,10 @@ if [ ! -s "$LOG9" ]; then
 fi
 if [ ! -s "$LOG10" ]; then
   echo "FAIL: no serial output on HID keyboard boot"
+  exit 1
+fi
+if [ ! -s "$LOG11" ]; then
+  echo "FAIL: no serial output on ext2 boot"
   exit 1
 fi
 
@@ -616,6 +648,11 @@ expect "fatrm: removed eftest.txt"    "FAT remove over EHCI disk" "$LOG9"
 expect "usb: HID keyboard ready (addr 1)" "HID keyboard enumeration" "$LOG10"
 expect "last key=40"                  "HID keyboard reports consumed" "$LOG10"
 expect "net     : PCI 1af4:"          "HID-typed shell command executes" "$LOG10"
+expect "POTERNX EXT2"                 "ext2 volume label listed" "$LOG11"
+expect "hello from ext2"              "ext2 cat baked file" "$LOG11"
+expect "ext2 docs live here"          "ext2 cat subdirectory file" "$LOG11"
+expect "00000000"                     "ext2 indirect file first line" "$LOG11"
+expect "00001399"                     "ext2 indirect file last line" "$LOG11"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"

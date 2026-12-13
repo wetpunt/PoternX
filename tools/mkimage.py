@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Build a raw BIOS disk image: boot sector + stage2 + kernel + userfs + FAT."""
+"""Build a raw BIOS disk image: boot sector + stage2 + kernel + userfs + FAT + ext2."""
 import sys, os, struct
 
 sys.dont_write_bytecode = True   # keep tools/__pycache__ out of the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mkfat
+import mkext2
 
 USERFS_LBA = 4096
 USERFS_SLOT_SECTORS = 288
@@ -84,6 +85,9 @@ def main():
         fat = mkfat.build_volume()
         f.seek(mkfat.FAT_LBA * 512)
         f.write(fat)
+        ext2 = mkext2.build_volume()
+        f.seek(mkext2.EXT2_LBA * 512)
+        f.write(ext2)
 
     total = 512 + len(stage2) + len(kernel)
     print(f"  boot     : {len(boot)} bytes")
@@ -93,7 +97,8 @@ def main():
     print(f"  userfs   : 2 x {USERFS_SLOT_SECTORS} sectors at LBA {USERFS_LBA}/{USERFS_LBA + USERFS_SLOT_SECTORS}")
     print(f"  header   : LBA {USERFS_HEADER_LBA}")
     print(f"  fat      : {len(fat) // 512} sectors at LBA {mkfat.FAT_LBA}")
-    print(f"  image    : {(mkfat.FAT_LBA + len(fat) // 512) * 512} bytes -> {out}")
+    print(f"  ext2     : {len(ext2) // 512} sectors at LBA {mkext2.EXT2_LBA}")
+    print(f"  image    : {(mkext2.EXT2_LBA + len(ext2) // 512) * 512} bytes -> {out}")
 
 
 if __name__ == "__main__":

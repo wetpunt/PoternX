@@ -25,6 +25,7 @@
 #include "net_config.h"
 #include "net_dhcp.h"
 #include "fatfs.h"
+#include "ext2fs.h"
 #include "ehci.h"
 #include "version.h"
 
@@ -85,6 +86,8 @@ static void cmd_help(void)
     kputs("  fatcat <path>     print a FAT file\n");
     kputs("  fatwrite <p> <t>  write text to a FAT file\n");
     kputs("  fatrm <path>      delete a FAT file\n");
+    kputs("  ext2 [path]       list the ext2 volume / a directory (RO)\n");
+    kputs("  ext2cat <path>    print an ext2 file (RO)\n");
     kputs("  logo / snow       show a little art\n");
     kputs("  gui               framebuffer frame demo (ESC/Q to exit)\n");
     kputs("  runelf [image]    hello info heap writefile cat ls stat rm dir dns http abi\n");
@@ -681,6 +684,11 @@ void shell_execute_line(char *line)
             if (fatfs_remove(argv[1]) == 0)
                 kprintf("fatrm: removed %s\n", argv[1]);
         } else kputs("fatrm: usage: fatrm <path>\n");
+    } else if (!strcmp(cmd, "ext2")) {
+        ext2_list(argc > 1 ? argv[1] : 0);
+    } else if (!strcmp(cmd, "ext2cat")) {
+        if (argc > 1) ext2_cat(argv[1]);
+        else kputs("ext2cat: usage: ext2cat <path>\n");
     } else if (!strcmp(cmd, "logo")) {
         cmd_logo();
     } else if (!strcmp(cmd, "snow")) {

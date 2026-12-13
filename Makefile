@@ -303,7 +303,7 @@ $(BUILD)/stage2.bin: PotLoader/stage2.asm $(BUILD)/kernel.bin $(BUILD)/PoternX_K
 	echo "        kernel: $$ks sectors loaded, $$ksz bytes reserved"; \
 	$(NASM) -f bin -D KERNEL_SECTORS=$$ks -D KERNEL_SIZE=$$ksz $< -o $@
 
-$(IMG): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin tools/mkimage.py tools/mkfat.py
+$(IMG): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin tools/mkimage.py tools/mkfat.py tools/mkext2.py
 	@python3 tools/mkimage.py $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin $@
 
 # --- UEFI boot: PotLoader/efi_main.c embeds the kernel, hands off via
