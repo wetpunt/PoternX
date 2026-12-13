@@ -30,3 +30,12 @@ int  keyboard_poll(void);
 int  keyboard_poll_event(void);
 u32  keyboard_mods(void);
 void keyboard_flush(void);
+
+/* Feed one 8-byte USB HID boot-keyboard report (modifier byte,
+ * reserved byte, six keycodes): press edges are translated into the
+ * shared input queue alongside PS/2 keys, and the report's modifier
+ * bits join keyboard_mods(). */
+void keyboard_usb_report(const u8 report[8]);
+
+/* HID usage of the most recent USB press edge (0 = none yet). */
+int  keyboard_usb_last_key(void);

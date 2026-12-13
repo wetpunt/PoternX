@@ -166,7 +166,14 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   cursor follows the tablet (relative boot-mouse devices are ignored).
   The regression test's eighth boot attaches a `usb-storage` image and
   a tablet pinned to explicit ports, round-trips a file through BOT
-  and injects an absolute pointer report over QMP.
+  and injects an absolute pointer report over QMP. A boot-protocol HID
+  keyboard (class 03, subclass 1, protocol 1) is enumerated the same
+  way on its own interrupt QH chained after the pointer QH, switched
+  to boot mode with SET_PROTOCOL, and polled into the shared keyboard
+  queue: press edges become the same ASCII/KEY_* events as PS/2 typing
+  (modifiers and CapsLock tracked per report), so the shell and the
+  desktop accept USB keystrokes identically. The tenth regression boot
+  attaches `usb-kbd` and types a `net` command over QMP (`tools/qmp_keys.py`).
 - **EHCI high-speed USB storage (main, after 1.3).** A second polled
   host driver finds an EHCI controller by PCI class 0x0C0320, resets
   it, builds a static MMIO async schedule (control + bulk-in/out QHs,
@@ -212,8 +219,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
-- **Verified offline.** `make test` reports 153 checks, 0 failures
-  (150 without OVMF, which skips the UEFI boot), and
+- **Verified offline.** `make test` reports 156 checks, 0 failures
+  (153 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -417,7 +424,7 @@ stat <f>          cd [path]         pwd
 savefs / loadfs   commit / undo userfs snapshot
 smp               list CPUs, IPI probe
 sound [hz] [ms]   AC97 status / play tone
-usb               USB UHCI/EHCI mass-storage status
+usb               USB UHCI/EHCI storage + HID status
 halt              poweroff / quit
 ```
 

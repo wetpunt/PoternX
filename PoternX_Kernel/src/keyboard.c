@@ -1,5 +1,6 @@
 #include "keyboard.h"
 #include "io.h"
+#include "usb.h"
 
 #define KBD_BUF_SIZE 256
 
@@ -13,6 +14,12 @@ static int ctrl_down;
 static int alt_down;
 static int caps_lock;
 static int extended;
+
+/* USB HID keyboard state: modifier levels come from each report's
+ * byte 0, caps is a toggle on the CapsLock press edge. */
+static int usb_shift, usb_ctrl, usb_alt, usb_caps;
+static u8  usb_prev[8];
+static int usb_last_key;
 
 static const char keymap[128] = {
     [0x01] = 27,  [0x02] = '1', [0x03] = '2', [0x04] = '3', [0x05] = '4',
@@ -161,6 +168,10 @@ void keyboard_irq(void)
 int keyboard_poll_event(void)
 {
     int c;
+    /* A USB HID keyboard shares this queue: harvest any pending
+     * report first so the shell sees it even with no PS/2 activity
+     * (and later, when the GUI is not running). */
+    usb_hid_poll();
     irq_disable();
     if (kbd_count == 0) {
         irq_enable();
@@ -195,9 +206,9 @@ void keyboard_flush(void)
 u32 keyboard_mods(void)
 {
     u32 mods = 0;
-    if (shift_down) mods |= KMOD_SHIFT;
-    if (ctrl_down)  mods |= KMOD_CTRL;
-    if (alt_down)   mods |= KMOD_ALT;
+    if (shift_down || usb_shift) mods |= KMOD_SHIFT;
+    if (ctrl_down || usb_ctrl)   mods |= KMOD_CTRL;
+    if (alt_down || usb_alt)     mods |= KMOD_ALT;
     return mods;
 }
 
@@ -210,4 +221,118 @@ int keyboard_getchar(void)
         }
         __asm__ volatile("sti; hlt" ::: "memory");
     }
+}
+
+/* ---- USB HID boot keyboard ---- */
+
+static void usb_key_press(u8 u)
+{
+    usb_last_key = u;
+
+    if (u == 0x39) {                    /* CapsLock toggles on press */
+        usb_caps = !usb_caps;
+        return;
+    }
+
+    /* Special keys share the PS/2 KEY_* codes. */
+    switch (u) {
+    case 0x49: kbd_push(KEY_INSERT); return;
+    case 0x4A: kbd_push(KEY_HOME);   return;
+    case 0x4B: kbd_push(KEY_PGUP);   return;
+    case 0x4C: kbd_push(KEY_DELETE); return;
+    case 0x4D: kbd_push(KEY_END);    return;
+    case 0x4E: kbd_push(KEY_PGDN);   return;
+    case 0x4F: kbd_push(KEY_RIGHT);  return;
+    case 0x50: kbd_push(KEY_LEFT);   return;
+    case 0x51: kbd_push(KEY_DOWN);   return;
+    case 0x52: kbd_push(KEY_UP);     return;
+    case 0x58: kbd_push('\n');       return;  /* keypad Enter */
+    default: break;
+    }
+
+    /* Keypad block: digits/punctuation regardless of shift/numlock. */
+    if (u >= 0x59 && u <= 0x62) {
+        kbd_push(u == 0x62 ? '0' : (int)('1' + (u - 0x59)));
+        return;
+    }
+    switch (u) {
+    case 0x54: kbd_push('/'); return;
+    case 0x55: kbd_push('*'); return;
+    case 0x56: kbd_push('-'); return;
+    case 0x57: kbd_push('+'); return;
+    case 0x63: kbd_push('.'); return;
+    default: break;
+    }
+
+    /* Letters: shift XOR caps decides the case. */
+    if (u >= 0x04 && u <= 0x1D) {
+        int c = 'a' + (u - 0x04);
+        if (usb_shift ^ usb_caps)
+            c = c - 'a' + 'A';
+        kbd_push(c);
+        return;
+    }
+
+    /* Digit row. */
+    if (u >= 0x1E && u <= 0x27) {
+        static const char lo[] = "1234567890";
+        static const char hi[] = "!@#$%^&*()";
+        kbd_push((int)(usb_shift ? hi[u - 0x1E] : lo[u - 0x1E]));
+        return;
+    }
+
+    /* Punctuation and editing keys. */
+    {
+        char lo = 0, hi = 0;
+        switch (u) {
+        case 0x28: lo = '\n'; break;
+        case 0x29: lo = 27;   break;
+        case 0x2A: lo = '\b'; break;
+        case 0x2B: lo = '\t'; break;
+        case 0x2C: lo = ' ';  break;
+        case 0x2D: lo = '-';  hi = '_'; break;
+        case 0x2E: lo = '=';  hi = '+'; break;
+        case 0x2F: lo = '[';  hi = '{'; break;
+        case 0x30: lo = ']';  hi = '}'; break;
+        case 0x31: lo = '\\'; hi = '|'; break;
+        case 0x33: lo = ';';  hi = ':'; break;
+        case 0x34: lo = '\''; hi = '"'; break;
+        case 0x35: lo = '`';  hi = '~'; break;
+        case 0x36: lo = ',';  hi = '<'; break;
+        case 0x37: lo = '.';  hi = '>'; break;
+        case 0x38: lo = '/';  hi = '?'; break;
+        default:   return;      /* F1..F12, locks, etc.: no key code */
+        }
+        kbd_push((int)(usb_shift && hi ? hi : lo));
+    }
+}
+
+void keyboard_usb_report(const u8 report[8])
+{
+    irq_disable();
+    /* Modifier byte: LCtrl LShift LAlt LGui RCtrl RShift RAlt RGui. */
+    usb_ctrl  = (report[0] & 0x11) != 0;
+    usb_shift = (report[0] & 0x22) != 0;
+    usb_alt   = (report[0] & 0x44) != 0;
+
+    /* A key is a press edge when it appears in this report but was
+     * absent from the previous one. */
+    for (int i = 2; i < 8; i++) {
+        u8 u = report[i];
+        if (u == 0) continue;
+        int was = 0;
+        for (int j = 2; j < 8; j++) {
+            if (usb_prev[j] == u) was = 1;
+        }
+        if (!was)
+            usb_key_press(u);
+    }
+    for (int i = 0; i < 8; i++)
+        usb_prev[i] = report[i];
+    irq_enable();
+}
+
+int keyboard_usb_last_key(void)
+{
+    return usb_last_key;
 }

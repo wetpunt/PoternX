@@ -1,5 +1,6 @@
 #include "usb.h"
 #include "console.h"
+#include "keyboard.h"
 #include "io.h"
 #include "mouse.h"
 #include "pci.h"
@@ -66,8 +67,10 @@ static u64 s_td_page;              /* TD_POOL descriptors */
 static u64 s_scratch;              /* descriptors, setup, CBW/CSW */
 
 static volatile qh_t *s_qh;        /* control/bulk QH at page offset 0 */
-static volatile qh_t *s_hid_qh;    /* interrupt QH at offset 16, chained
-                                      off the control QH's link */
+static volatile qh_t *s_hid_qh;    /* pointer interrupt QH at offset 16,
+                                      chained off the control QH */
+static volatile qh_t *s_kbd_qh;    /* keyboard interrupt QH at offset 32,
+                                      chained off the pointer QH */
 static volatile td_t *s_td;
 
 /* HID pointer (tablet) state. Its TD is the last pool slot and stays
@@ -80,6 +83,17 @@ static int s_hid_toggle;
 static u32 s_hid_x, s_hid_y, s_hid_buttons, s_hid_reports;
 #define HID_TD_INDEX (TD_POOL - 1u)
 #define HID_REPORT_OFF 0x800u
+
+/* HID boot keyboard state. Its TD is the second-to-last pool slot
+ * and stays queued on s_kbd_qh; completed reports are translated
+ * into the shared keyboard queue by keyboard_usb_report(). */
+static int s_kbd_ready;
+static u8  s_kbd_addr, s_kbd_ep;
+static u16 s_kbd_max, s_kbd_vid, s_kbd_pid;
+static int s_kbd_toggle;
+static u32 s_kbd_reports;
+#define KBD_TD_INDEX (TD_POOL - 2u)
+#define KBD_REPORT_OFF 0x900u
 
 static u8  s_addr;
 static u16 s_ep0max;
@@ -102,10 +116,7 @@ static u32 rd32be(const u8 *p)
 {
     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
 }
-static u32 rd32le(const u8 *p)
-{
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-}
+
 
 /* ---- transfer engine ------------------------------------------------- */
 
@@ -127,7 +138,7 @@ static void td_build(u32 idx, u8 pid, u8 addr, u8 ep, int toggle,
  * TD for completion. Returns 0 ok, -1 timeout, -2 TD error. */
 static int submit_chain(u32 n, u32 timeout_ticks)
 {
-    if (n == 0 || n > TD_POOL - 1u) return -2;   /* last slot is the HID TD */
+    if (n == 0 || n > TD_POOL - 2u) return -2;   /* last slots are HID TDs */
     for (u32 i = 0; i + 1 < n; i++) {
         s_td[i].link = (u32)(s_td_page + i * sizeof(td_t)) + sizeof(td_t)
                      | LINK_VF;
@@ -345,30 +356,59 @@ static void hid_arm(void)
              s_hid_max, s_scratch + HID_REPORT_OFF);
     __asm__ volatile("" ::: "memory");
     s_hid_qh->elink = (u32)(s_td_page + HID_TD_INDEX * sizeof(td_t)) | LINK_VF;
-    s_qh->hlink = (u32)(s_qh_page + 16) | LINK_QH;
+}
+
+static void kbd_arm(void)
+{
+    td_build(KBD_TD_INDEX, PID_IN, s_kbd_addr, s_kbd_ep, s_kbd_toggle,
+             s_kbd_max, s_scratch + KBD_REPORT_OFF);
+    __asm__ volatile("" ::: "memory");
+    s_kbd_qh->elink = (u32)(s_td_page + KBD_TD_INDEX * sizeof(td_t)) | LINK_VF;
 }
 
 int usb_hid_poll(void)
 {
-    if (!s_hid_ready) return 0;
-    volatile td_t *td = &s_td[HID_TD_INDEX];
-    if (td->ctrl & TD_ACTIVE) return 0;      /* still waiting (NAKed) */
+    int consumed = 0;
 
-    u32 ctrl = td->ctrl;
-    u32 len = (ctrl & TD_ACTLEN) + 1u;
-    int ok = !(ctrl & TD_ERR_MASK);
-    if (ok && len >= 5) {
-        const u8 *r = (const u8 *)(uintptr_t)(s_scratch + HID_REPORT_OFF);
-        s_hid_x = rd16le(r + 1);
-        s_hid_y = rd16le(r + 3);
-        s_hid_buttons = r[0] & 7u;
-        i32 wheel = len >= 6 ? (i32)(i8)r[5] : 0;
-        s_hid_reports++;
-        s_hid_toggle ^= 1;
-        mouse_set_absolute(s_hid_x, s_hid_y, s_hid_buttons, wheel);
+    if (s_hid_ready) {
+        volatile td_t *td = &s_td[HID_TD_INDEX];
+        if (!(td->ctrl & TD_ACTIVE)) {     /* a report landed (or errored) */
+            u32 ctrl = td->ctrl;
+            u32 len = (ctrl & TD_ACTLEN) + 1u;
+            int ok = !(ctrl & TD_ERR_MASK);
+            if (ok && len >= 5) {
+                const u8 *r = (const u8 *)(uintptr_t)(s_scratch + HID_REPORT_OFF);
+                s_hid_x = rd16le(r + 1);
+                s_hid_y = rd16le(r + 3);
+                s_hid_buttons = r[0] & 7u;
+                i32 wheel = len >= 6 ? (i32)(i8)r[5] : 0;
+                s_hid_reports++;
+                s_hid_toggle ^= 1;
+                mouse_set_absolute(s_hid_x, s_hid_y, s_hid_buttons, wheel);
+                consumed = 1;
+            }
+            hid_arm();                      /* re-queue for the next report */
+        }
     }
-    hid_arm();                              /* re-queue for the next report */
-    return ok ? 1 : 0;
+
+    if (s_kbd_ready) {
+        volatile td_t *td = &s_td[KBD_TD_INDEX];
+        if (!(td->ctrl & TD_ACTIVE)) {
+            u32 ctrl = td->ctrl;
+            u32 len = (ctrl & TD_ACTLEN) + 1u;
+            int ok = !(ctrl & TD_ERR_MASK);
+            if (ok && len >= 8) {
+                const u8 *r = (const u8 *)(uintptr_t)(s_scratch + KBD_REPORT_OFF);
+                s_kbd_reports++;
+                s_kbd_toggle ^= 1;
+                keyboard_usb_report(r);
+                consumed = 1;
+            }
+            kbd_arm();
+        }
+    }
+
+    return consumed;
 }
 
 void usb_print_status(void)
@@ -377,7 +417,7 @@ void usb_print_status(void)
         kputs("usb: no UHCI controller\n");
         return;
     }
-    if (!s_ready && !s_hid_ready) {
+    if (!s_ready && !s_hid_ready && !s_kbd_ready) {
         kputs("usb: UHCI controller present, no device\n");
         return;
     }
@@ -394,12 +434,21 @@ void usb_print_status(void)
                 (unsigned)s_hid_reports, (unsigned)s_hid_x,
                 (unsigned)s_hid_y, (unsigned)s_hid_buttons);
     }
+    if (s_kbd_ready) {
+        usb_hid_poll();
+        kprintf("usb: HID keyboard %#x:%04x addr %u, %u report(s), "
+                "last key=%u\n",
+                s_kbd_vid, s_kbd_pid, s_kbd_addr,
+                (unsigned)s_kbd_reports,
+                (unsigned)keyboard_usb_last_key());
+    }
 }
 
 /* ---- enumeration ----------------------------------------------------- */
 
 /* Enumerate whatever sits on one port and assign it `addr`.
- * Returns a bitmask: 1 = mass storage ready, 2 = HID pointer ready. */
+ * Returns a bitmask: 1 = mass storage ready, 2 = HID pointer ready,
+ * 4 = HID boot keyboard ready. */
 static int enumerate_port(u32 port_off, u8 addr)
 {
     u8 *buf = (u8 *)(uintptr_t)s_scratch;
@@ -450,15 +499,18 @@ static int enumerate_port(u32 port_off, u8 addr)
 
     u16 vid = dev_vid;
     u16 pid = dev_pid;
-    int is_mass = 0, is_hid = 0;
-    u8 m_in = 0, m_out = 0, h_ep = 0;
-    u16 m_inmax = 0, m_outmax = 0, h_max = 0;
+    int is_mass = 0, is_hid = 0, is_kbd = 0;
+    u8 m_in = 0, m_out = 0, h_ep = 0, k_ep = 0, kbd_iface = 0;
+    u16 m_inmax = 0, m_outmax = 0, h_max = 0, k_max = 0;
+    int cur_hid = 0, cur_kbd = 0;   /* endpoints belong to the last
+                                       interface descriptor seen */
     u32 off = buf[0];                   /* skip the config header itself */
     while (off + 2 <= total) {
         u8 dlen = buf[off];
         u8 dtype = buf[off + 1];
         if (dlen < 2) break;
         if (dtype == 4 && dlen >= 9) {          /* interface */
+            u8 ifnum = buf[off + 2];
             u8 cls = buf[off + 5];
             u8 sub = buf[off + 6];
             u8 proto = buf[off + 7];
@@ -467,7 +519,12 @@ static int enumerate_port(u32 port_off, u8 addr)
              * class 03, subclass 0, protocol 0). Boot-mouse devices
              * (protocol 2) speak a different relative report and are
              * left alone. */
-            if (cls == 0x03 && proto == 0) is_hid = 1;
+            cur_hid = (cls == 0x03 && proto == 0);
+            /* Boot-protocol HID keyboard (class 03, subclass 1,
+             * protocol 1): 8-byte reports we translate ourselves. */
+            cur_kbd = (cls == 0x03 && sub == 0x01 && proto == 0x01);
+            if (cur_hid) is_hid = 1;
+            if (cur_kbd) { is_kbd = 1; kbd_iface = ifnum; }
         } else if (dtype == 5 && dlen >= 7) {   /* endpoint */
             u8 eaddr = buf[off + 2];
             u8 attr = buf[off + 3] & 3;
@@ -481,14 +538,20 @@ static int enumerate_port(u32 port_off, u8 addr)
                     m_out = eaddr & 0x0F;
                     m_outmax = maxp;
                 }
-            } else if (attr == 3 && (eaddr & 0x80) && !h_ep) {
-                h_ep = eaddr & 0x0F;            /* interrupt IN */
-                h_max = maxp;
+            } else if (attr == 3 && (eaddr & 0x80)) {   /* interrupt IN */
+                if (cur_hid && !h_ep) {
+                    h_ep = eaddr & 0x0F;
+                    h_max = maxp;
+                } else if (cur_kbd && !k_ep) {
+                    k_ep = eaddr & 0x0F;
+                    k_max = maxp;
+                }
             }
         }
         off += dlen;
     }
-    if ((!is_mass || !m_in || !m_out) && (!is_hid || !h_ep)) return 0;
+    if ((!is_mass || !m_in || !m_out) && (!is_hid || !h_ep) &&
+        (!is_kbd || !k_ep)) return 0;
 
     int rc5 = usb_control(addr, ep0max, 0x00, 9, buf[5], 0, NULL, 0);
     if (rc5 != 0)
@@ -519,6 +582,21 @@ static int enumerate_port(u32 port_off, u8 addr)
         s_hid_ready = 1;
         hid_arm();
         found |= 2;
+    }
+    if (is_kbd && k_ep) {
+        /* Ask for the boot protocol (8-byte reports); devices must
+         * support it, and this makes the format deterministic. */
+        usb_control(addr, ep0max, 0x21, 0x0B, 0, kbd_iface, NULL, 0);
+        s_kbd_addr = addr;
+        s_kbd_ep = k_ep;
+        s_kbd_max = k_max > 64 ? 64 : k_max;
+        if (s_kbd_max < 8) s_kbd_max = 8;
+        s_kbd_vid = vid;
+        s_kbd_pid = pid;
+        s_kbd_toggle = 0;
+        s_kbd_ready = 1;
+        kbd_arm();
+        found |= 4;
     }
     return found;
 }
@@ -551,11 +629,16 @@ void usb_init(void)
     memset((void *)(uintptr_t)s_scratch, 0, PAGE_SIZE);
     s_qh = (volatile qh_t *)(uintptr_t)s_qh_page;
     s_hid_qh = (volatile qh_t *)(uintptr_t)(s_qh_page + 16);
+    s_kbd_qh = (volatile qh_t *)(uintptr_t)(s_qh_page + 32);
     s_td = (volatile td_t *)(uintptr_t)s_td_page;
-    s_qh->hlink = LINK_T;
+    /* Static QH chain: control -> pointer -> keyboard -> end. The
+     * interrupt QHs sit terminated until their device arms them. */
+    s_qh->hlink = (u32)(s_qh_page + 16) | LINK_QH;
     s_qh->elink = LINK_T;
-    s_hid_qh->hlink = LINK_T;
+    s_hid_qh->hlink = (u32)(s_qh_page + 32) | LINK_QH;
     s_hid_qh->elink = LINK_T;
+    s_kbd_qh->hlink = LINK_T;
+    s_kbd_qh->elink = LINK_T;
     for (int i = 0; i < 1024; i++) {
         ((volatile u32 *)(uintptr_t)s_framelist)[i] =
             (u32)s_qh_page | LINK_QH;
@@ -590,6 +673,9 @@ void usb_init(void)
     }
     if (found & 2) {
         kprintf("usb: HID pointer ready (addr %u)\n", s_hid_addr);
+    }
+    if (found & 4) {
+        kprintf("usb: HID keyboard ready (addr %u)\n", s_kbd_addr);
     }
     if (!found) {
         kputs("usb: UHCI controller ready, no supported device\n");

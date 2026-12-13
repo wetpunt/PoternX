@@ -192,15 +192,28 @@ static u32 run_chain(volatile ehci_qh_t *qh, int first, int n)
     reg_wr(E_STS, STS_IAA | STS_INT);
     reg_wr(E_CMD, reg_rd(E_CMD) | CMD_IAAD);
 
-    /* Done when the INT status bit announces the IOC qTD finished,
-     * or when the overlay token shows a terminal halt/error (a
-     * stalled intermediate qTD raises no INT). On a timeout, ring
-     * the doorbell again a couple of times before giving up on the
-     * device: a single missed advance must not disable EHCI for the
-     * rest of the boot (the caller then falls back to another disk,
-     * which would silently mask a wedged schedule). */
+    /* Completion has three signals, because no single one is
+     * trustworthy on its own (QEMU occasionally parks the async
+     * engine at the list head with IAA set and the IOC interrupt
+     * never delivered, even though the transfer finished):
+     *   1. the INT status bit (IOC qTD finished) -- fast path;
+     *   2. the overlay token inactive with a terminal error (a
+     *      stalled intermediate qTD raises no INT);
+     *   3. the overlay token inactive with the byte count drained
+     *      and the overlay next pointer at the terminate pointer --
+     *      the last qTD retired. This is confirmed by two identical
+     *      reads, since the overlay is rewritten between packets of
+     *      a multi-packet qTD (where the count is still non-zero).
+     * On a timeout the doorbell is re-rung (un-parking a parked
+     * engine) a couple of times before giving up on the device: a
+     * single missed advance must not disable EHCI for the rest of
+     * the boot, which the caller would silently mask by falling
+     * back to another disk. The per-attempt deadline is short
+     * (200 ticks = 2 s; healthy transfers take milliseconds) so a
+     * wedged schedule fails over in seconds, not tens of seconds. */
     for (int attempt = 0; attempt < 3; attempt++) {
-        u64 deadline = pit_ticks() + 2000;
+        u64 deadline = pit_ticks() + 200;
+        u32 prev_tok = 0xFFFFFFFFu;
         for (;;) {
             if (reg_rd(E_STS) & STS_INT) {
                 /* Let the final writeback settle before reading it. */
@@ -209,8 +222,17 @@ static u32 run_chain(volatile ehci_qh_t *qh, int first, int n)
                 return qh->ov_token;
             }
             u32 tok = qh->ov_token;
-            if (!(tok & QTD_ACTIVE) && (tok & QTD_ERR_MASK))
-                return tok;
+            if (!(tok & QTD_ACTIVE)) {
+                if (tok & QTD_ERR_MASK)
+                    return tok;
+                if (QTD_LENGTH(tok) == 0 && (qh->ov_next & LINK_T)) {
+                    if (tok == prev_tok)
+                        return tok;
+                    prev_tok = tok;
+                    cpu_relax();
+                    continue;
+                }
+            }
             if (pit_ticks() >= deadline)
                 break;
             cpu_relax();

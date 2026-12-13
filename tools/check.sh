@@ -382,6 +382,33 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Tenth boot: USB HID boot keyboard. A usb-kbd on the UHCI controller
+# is enumerated and switched to the boot protocol; its interrupt-IN
+# reports are translated press-edge by press-edge into the shared
+# keyboard queue, so QMP-typed keys execute as shell commands here
+# (`net`), and `usb` shows the consumed reports (last key = Enter).
+LOG10=build/serial10.log
+QMP10=build/qmp10.sock
+rm -f "$LOG10" "$QMP10"
+qemu-system-x86_64 -machine pc -smp 1 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -device piix3-usb-uhci,id=uhci0 \
+  -device usb-kbd,bus=uhci0.0,port=1 \
+  -qmp unix:"$QMP10",server,nowait \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG10" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu10.out 2>&1 &
+QPID=$!
+sleep 8
+send_cmd "usb"
+python3 tools/qmp_keys.py "$QMP10" $'net\n'
+sleep 1
+send_cmd "usb"
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -418,6 +445,10 @@ if [ ! -s "$LOG8" ]; then
 fi
 if [ ! -s "$LOG9" ]; then
   echo "FAIL: no serial output on EHCI boot"
+  exit 1
+fi
+if [ ! -s "$LOG10" ]; then
+  echo "FAIL: no serial output on HID keyboard boot"
   exit 1
 fi
 
@@ -582,6 +613,9 @@ expect "from-ehci"                    "EHCI write/save/loadfs round-trip" "$LOG9
 expect "fatwrite: wrote 13 bytes to eftest.txt" "FAT write over EHCI disk" "$LOG9"
 expect "ehci-fat-datapoternx>"        "FAT cat over EHCI disk" "$LOG9"
 expect "fatrm: removed eftest.txt"    "FAT remove over EHCI disk" "$LOG9"
+expect "usb: HID keyboard ready (addr 1)" "HID keyboard enumeration" "$LOG10"
+expect "last key=40"                  "HID keyboard reports consumed" "$LOG10"
+expect "net     : PCI 1af4:"          "HID-typed shell command executes" "$LOG10"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"
