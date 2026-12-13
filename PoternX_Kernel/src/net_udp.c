@@ -1,4 +1,5 @@
 #include "net_udp.h"
+#include "net_config.h"
 #include "net_icmp.h"
 #include "virtio_net.h"
 #include "pit.h"
@@ -7,10 +8,6 @@
 #define ETH_TYPE_IP      0x0800u
 #define IP_PROTO_UDP     17u
 #define UDP_MAX_FRAME    1600u
-#define LOCAL_IP_0 10u
-#define LOCAL_IP_1 0u
-#define LOCAL_IP_2 2u
-#define LOCAL_IP_3 15u
 
 static void put16(u8 *p, u16 v)
 {
@@ -74,8 +71,7 @@ int net_udp_send(const u8 dst_ip[4], u16 src_port, u16 dst_port,
     put16(ip + 2, (u16)(20 + 8 + len));
     ip[8] = 64;
     ip[9] = IP_PROTO_UDP;
-    ip[12] = LOCAL_IP_0; ip[13] = LOCAL_IP_1;
-    ip[14] = LOCAL_IP_2; ip[15] = LOCAL_IP_3;
+    memcpy(ip + 12, net_config_ip(), 4);
     memcpy(ip + 16, dst_ip, 4);
     put16(ip + 10, ip_checksum(ip, 20));
 
@@ -108,8 +104,7 @@ int net_udp_ready(u16 local_port, const u8 want_src[4], u16 want_src_port)
         if (ip[9] != IP_PROTO_UDP) continue;
         if (ip_len < ihl + 8u || ip_len > (u32)len - 14u) continue;
         if (!checksum_ok(ip_checksum(ip, ihl))) continue;
-        if (ip[16] != LOCAL_IP_0 || ip[17] != LOCAL_IP_1 ||
-            ip[18] != LOCAL_IP_2 || ip[19] != LOCAL_IP_3) continue;
+        if (memcmp(ip + 16, net_config_ip(), 4) != 0) continue;
 
         u8 *udp = ip + ihl;
         u16 udp_len = get16(udp + 4);
@@ -149,8 +144,7 @@ int net_udp_recv(u16 local_port, const u8 want_src[4], u16 want_src_port,
             if (ip[9] != IP_PROTO_UDP) continue;
             if (ip_len < ihl + 8u || ip_len > (u32)len - 14u) continue;
             if (!checksum_ok(ip_checksum(ip, ihl))) continue;
-            if (ip[16] != LOCAL_IP_0 || ip[17] != LOCAL_IP_1 ||
-                ip[18] != LOCAL_IP_2 || ip[19] != LOCAL_IP_3) continue;
+            if (memcmp(ip + 16, net_config_ip(), 4) != 0) continue;
 
             u8 *udp = ip + ihl;
             u16 udp_len = get16(udp + 4);

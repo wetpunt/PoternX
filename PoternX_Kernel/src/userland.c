@@ -28,6 +28,7 @@
 #include "writefile_elf.h"
 #include "userfs.h"
 #include "net_udp.h"
+#include "net_config.h"
 
 /* Linux syscall numbers used by the baked test programs. */
 #define SYS_READ         0
@@ -1698,7 +1699,6 @@ static i64 sys_socket(u64 domain, u64 type, u64 protocol)
 
 static i64 sys_bind(u64 fd, u64 addr, u64 addrlen)
 {
-    static const u8 local_ip[4] = { 10, 0, 2, 15 };
     static const u8 any_ip[4] = { 0, 0, 0, 0 };
     user_socket_t *s = user_socket_get(fd);
     u8 ip[4];
@@ -1707,7 +1707,7 @@ static i64 sys_bind(u64 fd, u64 addr, u64 addrlen)
     if (!s) return -9;                      /* -EBADF */
     if (s->bound || s->connected) return -22; /* -EINVAL */
     if (user_parse_sockaddr(addr, addrlen, ip, &port) != 0) return -14;
-    if (memcmp(ip, local_ip, 4) != 0 && memcmp(ip, any_ip, 4) != 0) {
+    if (memcmp(ip, net_config_ip(), 4) != 0 && memcmp(ip, any_ip, 4) != 0) {
         return -99;                         /* -EADDRNOTAVAIL */
     }
     if (port != 0) {
@@ -1739,8 +1739,6 @@ static i64 sys_listen(u64 fd, u64 backlog)
 
 static i64 sys_accept_impl(u64 fd, u64 addr, u64 addrlen_ptr, u64 flags)
 {
-    static const u8 local_ip[4] = { 10, 0, 2, 15 };
-    (void)local_ip;
     user_socket_t *ls = user_socket_get(fd);
     u8 pip[4];
     u16 pport = 0;
@@ -1913,7 +1911,6 @@ static i64 sys_recvfrom(u64 fd, u64 buf, u64 len, u64 flags,
 
 static i64 sys_sockname(u64 fd, u64 addr, u64 addrlen_ptr, int want_peer)
 {
-    static const u8 local_ip[4] = { 10, 0, 2, 15 };
     user_socket_t *s = user_socket_get(fd);
     u8 *out;
     u16 port;
@@ -1929,7 +1926,7 @@ static i64 sys_sockname(u64 fd, u64 addr, u64 addrlen_ptr, int want_peer)
     out[0] = AF_INET; out[1] = 0;
     port = want_peer ? s->peer_port : s->local_port;
     out[2] = (u8)(port >> 8); out[3] = (u8)port;
-    ip = want_peer ? s->peer : local_ip;
+    ip = want_peer ? s->peer : net_config_ip();
     memcpy(out + 4, ip, 4);
     *(u32 *)(uintptr_t)addrlen_ptr = 16;
     return 0;

@@ -1,4 +1,5 @@
 #include "net_tcp.h"
+#include "net_config.h"
 #include "net_dns.h"
 #include "net_icmp.h"
 #include "virtio_net.h"
@@ -20,10 +21,6 @@
 #define TCP_SYN_TRIES    3
 #define TCP_SYN_TIMEOUT  2000u
 
-#define LOCAL_IP_0 10u
-#define LOCAL_IP_1 0u
-#define LOCAL_IP_2 2u
-#define LOCAL_IP_3 15u
 
 static void put16(u8 *p, u16 v)
 {
@@ -83,8 +80,7 @@ static u16 transport_checksum(const u8 src[4], const u8 dst[4], u8 proto,
 
 static u16 tcp_checksum(const u8 dst[4], const u8 *tcp, u32 len)
 {
-    const u8 local[4] = { LOCAL_IP_0, LOCAL_IP_1, LOCAL_IP_2, LOCAL_IP_3 };
-    return transport_checksum(local, dst, IP_PROTO_TCP, tcp, len);
+    return transport_checksum(net_config_ip(), dst, IP_PROTO_TCP, tcp, len);
 }
 
 static int parse_ip(const char *s, u8 out[4])
@@ -126,8 +122,7 @@ static int tcp_emit(const u8 dstmac[6], const u8 dst[4], u16 sport, u16 dport,
     put16(ip + 4, 0x3333);
     ip[8] = 64;
     ip[9] = IP_PROTO_TCP;
-    ip[12] = LOCAL_IP_0; ip[13] = LOCAL_IP_1;
-    ip[14] = LOCAL_IP_2; ip[15] = LOCAL_IP_3;
+    memcpy(ip + 12, net_config_ip(), 4);
     memcpy(ip + 16, dst, 4);
     put16(ip + 10, checksum(ip, 20));
 
@@ -156,8 +151,7 @@ static void tcp_service_arp(const u8 *f, int len)
     if (a[4] != 6 || a[5] != 4) return;
     if (get16(a + 6) != 1) return;                   /* request only */
     const u8 *tpa = a + 24;
-    if (tpa[0] != LOCAL_IP_0 || tpa[1] != LOCAL_IP_1 ||
-        tpa[2] != LOCAL_IP_2 || tpa[3] != LOCAL_IP_3) return;
+    if (memcmp(tpa, net_config_ip(), 4) != 0) return;
 
     u8 frame[14 + 28];
     const u8 *mine = vnet_mac();
@@ -171,8 +165,7 @@ static void tcp_service_arp(const u8 *f, int len)
     r[4] = 6; r[5] = 4;
     put16(r + 6, 2);                                 /* reply */
     memcpy(r + 8, mine, 6);
-    r[14] = LOCAL_IP_0; r[15] = LOCAL_IP_1;
-    r[16] = LOCAL_IP_2; r[17] = LOCAL_IP_3;
+    memcpy(r + 14, net_config_ip(), 4);
     memcpy(r + 18, a + 8, 6);
     memcpy(r + 24, a + 14, 4);
     vnet_send(frame, (int)sizeof(frame));
@@ -203,8 +196,7 @@ static int tcp_wait(const u8 server[4], u16 sport, u16 dport,
             if (!checksum_ok(checksum(ip, ihl))) continue;
             if (ip[12] != server[0] || ip[13] != server[1] ||
                 ip[14] != server[2] || ip[15] != server[3]) continue;
-            if (ip[16] != LOCAL_IP_0 || ip[17] != LOCAL_IP_1 ||
-                ip[18] != LOCAL_IP_2 || ip[19] != LOCAL_IP_3) continue;
+            if (memcmp(ip + 16, net_config_ip(), 4) != 0) continue;
 
             u8 *tcp = ip + ihl;
             if (get16(tcp + 0) != dport || get16(tcp + 2) != sport) continue;
@@ -389,8 +381,7 @@ int net_tcp_ready(const net_tcp_session_t *s)
         if (!checksum_ok(checksum(ip, ihl))) continue;
         if (ip[12] != s->server[0] || ip[13] != s->server[1] ||
             ip[14] != s->server[2] || ip[15] != s->server[3]) continue;
-        if (ip[16] != LOCAL_IP_0 || ip[17] != LOCAL_IP_1 ||
-            ip[18] != LOCAL_IP_2 || ip[19] != LOCAL_IP_3) continue;
+        if (memcmp(ip + 16, net_config_ip(), 4) != 0) continue;
 
         u8 *tcp = ip + ihl;
         if (get16(tcp + 0) != s->peer_port ||
@@ -429,8 +420,7 @@ static int tcp_scan(const u8 *buf, int len, u16 local_port,
     if (ip_len < ihl + 20u || ip_len > (u32)len - 14u) return 0;
     if (ip[9] != IP_PROTO_TCP) return 0;
     if (!checksum_ok(checksum(ip, ihl))) return 0;
-    if (ip[16] != LOCAL_IP_0 || ip[17] != LOCAL_IP_1 ||
-        ip[18] != LOCAL_IP_2 || ip[19] != LOCAL_IP_3) return 0;
+    if (memcmp(ip + 16, net_config_ip(), 4) != 0) return 0;
     const u8 *tcp = ip + ihl;
     if (get16(tcp + 2) != local_port) return 0;
     u32 seg_len = ip_len - ihl;

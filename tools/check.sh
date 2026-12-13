@@ -306,7 +306,8 @@ wait $QPID 2>/dev/null
 # and userfs picks the USB disk as the snapshot store (below NVMe/AHCI,
 # above ATA PIO), so write/savefs/loadfs round-trips through USB sector
 # transfers here; the tablet's absolute reports are injected over QMP
-# (HMP mouse_move is relative-only and tablets ignore it).
+# (HMP mouse_move is relative-only and tablets ignore it). This boot's
+# user-net also carries slirp's DHCP server, so `net dhcp` leases here.
 LOG8=build/serial8.log
 USBIMG=build/usb.img
 QMP8=build/qmp8.sock
@@ -328,6 +329,9 @@ send_cmd "usb"
 python3 tools/qmp_input.py "$QMP8" 16384 8192 >/dev/null 2>&1
 sleep 1
 send_cmd "usb"
+send_cmd "net dhcp"
+sleep 1
+send_cmd "net"
 send_cmd "write usbfile.txt from-usb"
 send_cmd "savefs"
 send_cmd "loadfs"
@@ -517,6 +521,8 @@ expect "usb: UHCI mass storage ready" "UHCI enumeration + BOT ready" "$LOG8"
 expect "sectors x 512 B"              "shell usb status" "$LOG8"
 expect "usb: HID pointer ready"       "USB HID tablet enumerated" "$LOG8"
 expect "last x=16384 y=8192"          "HID absolute report" "$LOG8"
+expect "dhcp: offer 10.0.2.15 from 10.0.2.2" "DHCP offer over user-net" "$LOG8"
+expect "dhcp: bound: 10.0.2.15/24 via 10.0.2.2" "DHCP lease applied" "$LOG8"
 expect "userfs restored from previous snapshot" "loadfs over USB" "$LOG8"
 expect "from-usb"                     "USB write/save/loadfs round-trip" "$LOG8"
 if [ "$HAVE_UEFI" -eq 1 ]; then

@@ -166,6 +166,15 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   The regression test's eighth boot attaches a `usb-storage` image and
   a tablet pinned to explicit ports, round-trips a file through BOT
   and injects an absolute pointer report over QMP.
+- **DHCP client (main, after 1.3).** IPv4 configuration (address,
+  mask, gateway, DNS) lives in one `net_config` module instead of
+  per-driver macros; it boots with the QEMU defaults
+  (10.0.2.15/24 via 10.0.2.2, dns 10.0.2.3) and `net dhcp` runs a
+  polled DISCOVER/OFFER/REQUEST/ACK exchange (broadcast replies,
+  xid/chaddr/cookie matching) that replaces them with a real lease.
+  With no server answering it keeps the static configuration. The
+  `net` status shows the current source (static or dhcp + lease
+  time), and the eighth regression boot leases against slirp.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -180,8 +189,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
-- **Verified offline.** `make test` reports 139 checks, 0 failures
-  (136 without OVMF, which skips the UEFI boot), and
+- **Verified offline.** `make test` reports 141 checks, 0 failures
+  (138 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -369,7 +378,8 @@ help              about / version   sysinfo        mem
 heap              cpu               video          time
 uptime / ticks    echo <text>       clear          color <0-15>
 beep [hz] [ms]    logo / snow       test           panic
-gui / net         desktop / virtio-net status (net arp tests TX/RX)
+gui / net         desktop / virtio-net status (net arp tests TX/RX,
+                  net dhcp takes a DHCP lease)
 ping [host]       ICMP echo test via virtio-net
 dns [name]        UDP DNS lookup via 10.0.2.3
 runelf dns        ring-3 socket(AF_INET/SOCK_DGRAM) DNS client

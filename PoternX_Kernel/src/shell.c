@@ -22,6 +22,8 @@
 #include "net_icmp.h"
 #include "net_dns.h"
 #include "net_tcp.h"
+#include "net_config.h"
+#include "net_dhcp.h"
 #include "version.h"
 
 #define LINE_MAX 128
@@ -57,7 +59,7 @@ static void cmd_help(void)
     kputs("  cpu               CPUID vendor/brand/features\n");
     kputs("  smp               online CPUs (MADT/LAPIC) + IPI probe\n");
     kputs("  video [WxH]       framebuffer details / set mode (virtio-gpu)\n");
-    kputs("  net / net arp     adapter status / ARP test\n");
+    kputs("  net [arp|dhcp]    adapter status / ARP test / DHCP lease\n");
     kputs("  ping [host]       ICMP echo test via virtio-net\n");
     kputs("  dns [name]        UDP DNS lookup (default localhost)\n");
     kputs("  http [host] [path] minimal TCP/HTTP GET\n");
@@ -246,6 +248,24 @@ static void net_put16(u8 *p, u16 v)
     p[1] = (u8)v;
 }
 
+static void fmt_ipv4(char *out, const u8 ip[4])
+{
+    char *p = out;
+    for (int i = 0; i < 4; i++) {
+        u32 v = ip[i];
+        char tmp[4];
+        int n = 0;
+        if (!v) tmp[n++] = '0';
+        while (v) {
+            tmp[n++] = (char)('0' + v % 10u);
+            v /= 10u;
+        }
+        while (n) *p++ = tmp[--n];
+        if (i < 3) *p++ = '.';
+    }
+    *p = 0;
+}
+
 static void cmd_net_arp(void)
 {
     const u8 *mac = vnet_mac();
@@ -269,23 +289,30 @@ static void cmd_net_arp(void)
     frame[18] = 6;
     frame[19] = 4;
     net_put16(frame + 20, 0x0001);       /* request */
-    frame[28] = 10; frame[29] = 0; frame[30] = 2; frame[31] = 15;
-    frame[38] = 10; frame[39] = 0; frame[40] = 2; frame[41] = 2;
+    memcpy(frame + 28, net_config_ip(), 4);
+    memcpy(frame + 38, net_config_gw(), 4);
 
     if (vnet_send(frame, sizeof(frame)) < 0) {
         kputs("net arp: transmit failed\n");
         return;
     }
-    kputs("net arp: request sent to 10.0.2.2\n");
+    {
+        const u8 *gw = net_config_gw();
+        kprintf("net arp: request sent to %u.%u.%u.%u\n",
+                (unsigned)gw[0], (unsigned)gw[1],
+                (unsigned)gw[2], (unsigned)gw[3]);
+    }
 
     for (i = 0; i < 200; i++) {
         vnet_poll();
         while ((len = vnet_recv(buf, sizeof(buf))) >= 0) {
             if (len >= 42 && buf[12] == 0x08 && buf[13] == 0x06 &&
                 buf[20] == 0x00 && buf[21] == 0x02 &&
-                buf[38] == 10 && buf[39] == 0 &&
-                buf[40] == 2 && buf[41] == 15) {
-                kprintf("net arp: reply from 10.0.2.2 (%02x:%02x:%02x:%02x:%02x:%02x)\n",
+                memcmp(buf + 38, net_config_ip(), 4) == 0) {
+                const u8 *gw = net_config_gw();
+                kprintf("net arp: reply from %u.%u.%u.%u (%02x:%02x:%02x:%02x:%02x:%02x)\n",
+                        (unsigned)gw[0], (unsigned)gw[1],
+                        (unsigned)gw[2], (unsigned)gw[3],
                         (unsigned)buf[22], (unsigned)buf[23], (unsigned)buf[24],
                         (unsigned)buf[25], (unsigned)buf[26], (unsigned)buf[27]);
                 return;
@@ -309,6 +336,10 @@ static void cmd_net(char **argv, int argc)
         net_ping(argc > 2 ? argv[2] : 0);
         return;
     }
+    if (argc > 1 && !strcmp(argv[1], "dhcp")) {
+        net_dhcp_lease();
+        return;
+    }
     if (!vnet_active()) {
         kputs("net     : no virtio-net device\n");
         return;
@@ -324,6 +355,7 @@ static void cmd_net(char **argv, int argc)
             vnet_link_up() ? "up" : "down",
             (unsigned)vnet_rx_packets(), (unsigned)vnet_rx_bytes(),
             (unsigned)vnet_tx_packets(), (unsigned)vnet_tx_bytes());
+    net_config_print("ip      ");
 }
 
 static void cmd_uptime(void)
@@ -445,7 +477,14 @@ void shell_execute_line(char *line)
             kprintf("dns: %s: resolve failed\n", name);
         }
     } else if (!strcmp(cmd, "http")) {
-        const char *host = argc > 1 ? argv[1] : "10.0.2.2";
+        char hostbuf[16];
+        const char *host;
+        if (argc > 1) {
+            host = argv[1];
+        } else {
+            fmt_ipv4(hostbuf, net_config_gw());
+            host = hostbuf;
+        }
         const char *path = argc > 2 ? argv[2] : "/";
         char body[1024];
         u32 len = 0;

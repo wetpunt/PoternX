@@ -1,4 +1,5 @@
 #include "net_dns.h"
+#include "net_config.h"
 #include "net_udp.h"
 #include "pit.h"
 #include "string.h"
@@ -179,7 +180,7 @@ static int parse_reply(const u8 *reply, u32 len, u16 tid,
 
 int net_dns_query(const char *name, u8 out_ip[4])
 {
-    u8 gw[4] = { 10, 0, 2, 3 };   /* QEMU user-mode DNS proxy */
+    const u8 *gw = net_config_dns();
     u8 query[512];
     u8 reply[512];
     int qname_len;
