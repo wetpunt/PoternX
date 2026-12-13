@@ -152,15 +152,20 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   The shell's `beep` uses AC97 when present and falls back to the PC
   speaker; `sound [hz] [ms]` reports status or plays a tone. The
   seventh `check.sh` boot attaches the device and proves playback.
-- **USB mass storage (main, after 1.3).** A polled UHCI host driver
-  finds the controller by PCI class, resets the port, enumerates the
-  device (SET_ADDRESS, descriptors, SET_CONFIGURATION) and speaks
-  Bulk-Only Transport to a mass-storage endpoint pair (INQUIRY, READ
-  CAPACITY, READ(10)/WRITE(10) with persistent data toggles). userfs
-  uses the USB disk as its snapshot store below NVMe/AHCI and above
-  ATA PIO, and the `usb` shell command reports the device. The
-  regression test's eighth boot attaches a `usb-storage` image and
-  round-trips a file through it.
+- **USB mass storage + HID pointer (main, after 1.3).** A polled UHCI
+  host driver finds the controller by PCI class, resets the port,
+  enumerates devices (SET_ADDRESS, descriptors, SET_CONFIGURATION) and
+  speaks Bulk-Only Transport to a mass-storage endpoint pair (INQUIRY,
+  READ CAPACITY, READ(10)/WRITE(10) with persistent data toggles).
+  userfs uses the USB disk as its snapshot store below NVMe/AHCI and
+  above ATA PIO, and the `usb` shell command reports the device. A
+  report-protocol HID tablet on the second port is polled through an
+  interrupt-IN transfer descriptor chained off the control QH; its
+  absolute reports feed the same mouse state as PS/2, so the desktop
+  cursor follows the tablet (relative boot-mouse devices are ignored).
+  The regression test's eighth boot attaches a `usb-storage` image and
+  a tablet pinned to explicit ports, round-trips a file through BOT
+  and injects an absolute pointer report over QMP.
 - **TCP hardening.** IP/TCP checksum validation, sequence-number checks,
   partial ACKs that only consume what the caller's buffer can hold, duplicate
   and out-of-order re-ACKs, RST/FIN handling, and SYN retransmission.
@@ -175,8 +180,8 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
-- **Verified offline.** `make test` reports 137 checks, 0 failures
-  (134 without OVMF, which skips the UEFI boot), and
+- **Verified offline.** `make test` reports 139 checks, 0 failures
+  (136 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 

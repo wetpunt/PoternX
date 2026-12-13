@@ -5,6 +5,7 @@
 #include "theme.h"
 #include "apps.h"
 #include "mouse.h"
+#include "usb.h"
 #include "keyboard.h"
 #include "heap.h"
 #include "pit.h"
@@ -1606,6 +1607,8 @@ void gui_run(void)
     last_moves = mouse_move_count();
 
     while (running) {
+        usb_hid_poll();             /* USB tablet reports feed the same
+                                       mouse state as PS/2 */
         i32 mx = mouse_x();
         i32 my = mouse_y();
         int press = mouse_take_press(0);

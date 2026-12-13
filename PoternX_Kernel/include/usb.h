@@ -17,5 +17,11 @@ int  usb_available(void);          /* mass-storage device ready */
 int  usb_read_sectors(u32 lba, u16 count, void *buf);
 int  usb_write_sectors(u32 lba, u16 count, const void *buf);
 
+/* Poll the HID pointer (if a tablet was enumerated). Consumes a
+ * completed interrupt-IN report, re-arms its TD, and feeds the
+ * position/buttons/wheel into the mouse state. Returns 1 when a
+ * new report was consumed. */
+int usb_hid_poll(void);
+
 /* One-line status for the shell `usb` command. */
 void usb_print_status(void);

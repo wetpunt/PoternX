@@ -7,6 +7,11 @@
 void mouse_init(u32 screen_w, u32 screen_h);
 /* Clamp the cursor into a new screen size after a mode switch. */
 void mouse_set_screen(u32 screen_w, u32 screen_h);
+/* Absolute positioning (USB HID tablet): coordinates are in the
+ * tablet's 0..32767 range and scaled to the current screen here.
+ * buttons uses the usual bit0=left, bit1=right, bit2=middle layout;
+ * wheel_delta follows the PS/2 sign convention (positive = up). */
+void mouse_set_absolute(u32 raw_x, u32 raw_y, u32 buttons, i32 wheel_delta);
 void mouse_irq(void);
 
 int  mouse_present(void);

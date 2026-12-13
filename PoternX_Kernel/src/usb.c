@@ -1,6 +1,7 @@
 #include "usb.h"
 #include "console.h"
 #include "io.h"
+#include "mouse.h"
 #include "pci.h"
 #include "pit.h"
 #include "pmm.h"
@@ -64,8 +65,21 @@ static u64 s_qh_page;              /* one QH at offset 0 */
 static u64 s_td_page;              /* TD_POOL descriptors */
 static u64 s_scratch;              /* descriptors, setup, CBW/CSW */
 
-static volatile qh_t *s_qh;
+static volatile qh_t *s_qh;        /* control/bulk QH at page offset 0 */
+static volatile qh_t *s_hid_qh;    /* interrupt QH at offset 16, chained
+                                      off the control QH's link */
 static volatile td_t *s_td;
+
+/* HID pointer (tablet) state. Its TD is the last pool slot and stays
+ * queued on s_hid_qh; the controller retries it every frame and the
+ * TD completes (Active cleared) when a report arrives. */
+static int s_hid_ready;
+static u8  s_hid_addr, s_hid_ep;
+static u16 s_hid_max, s_hid_vid, s_hid_pid;
+static int s_hid_toggle;
+static u32 s_hid_x, s_hid_y, s_hid_buttons, s_hid_reports;
+#define HID_TD_INDEX (TD_POOL - 1u)
+#define HID_REPORT_OFF 0x800u
 
 static u8  s_addr;
 static u16 s_ep0max;
@@ -113,7 +127,7 @@ static void td_build(u32 idx, u8 pid, u8 addr, u8 ep, int toggle,
  * TD for completion. Returns 0 ok, -1 timeout, -2 TD error. */
 static int submit_chain(u32 n, u32 timeout_ticks)
 {
-    if (n == 0 || n > TD_POOL) return -2;
+    if (n == 0 || n > TD_POOL - 1u) return -2;   /* last slot is the HID TD */
     for (u32 i = 0; i + 1 < n; i++) {
         s_td[i].link = (u32)(s_td_page + i * sizeof(td_t)) + sizeof(td_t)
                      | LINK_VF;
@@ -160,7 +174,7 @@ static int usb_control(u8 addr, u16 ep0max, u8 reqtype, u8 request,
     while (off < len) {
         u16 chunk = len - off;
         if (chunk > ep0max) chunk = ep0max;
-        if (n >= TD_POOL - 1) return -2;
+        if (n >= TD_POOL - 2u) return -2;
         td_build(n++, dir_in ? PID_IN : PID_OUT, addr, 0, toggle,
                  chunk, (u64)(uintptr_t)data + off);
         toggle ^= 1;
@@ -205,7 +219,7 @@ static int bulk_xfer(u8 ep, u16 maxpkt, int dir_in, u64 bufphys, u32 len,
     while (off < len) {
         u32 chunk = len - off;
         if (chunk > maxpkt) chunk = maxpkt;
-        if (n >= TD_POOL) return -2;
+        if (n >= TD_POOL - 1u) return -2;
         td_build(n++, dir_in ? PID_IN : PID_OUT, s_addr, ep, *toggle,
                  chunk, bufphys + off);
         *toggle ^= 1;
@@ -325,24 +339,68 @@ int usb_write_sectors(u32 lba, u16 count, const void *buf)
     return bot_rw(lba, count, (void *)buf, 1);
 }
 
+static void hid_arm(void)
+{
+    td_build(HID_TD_INDEX, PID_IN, s_hid_addr, s_hid_ep, s_hid_toggle,
+             s_hid_max, s_scratch + HID_REPORT_OFF);
+    __asm__ volatile("" ::: "memory");
+    s_hid_qh->elink = (u32)(s_td_page + HID_TD_INDEX * sizeof(td_t)) | LINK_VF;
+    s_qh->hlink = (u32)(s_qh_page + 16) | LINK_QH;
+}
+
+int usb_hid_poll(void)
+{
+    if (!s_hid_ready) return 0;
+    volatile td_t *td = &s_td[HID_TD_INDEX];
+    if (td->ctrl & TD_ACTIVE) return 0;      /* still waiting (NAKed) */
+
+    u32 ctrl = td->ctrl;
+    u32 len = (ctrl & TD_ACTLEN) + 1u;
+    int ok = !(ctrl & TD_ERR_MASK);
+    if (ok && len >= 5) {
+        const u8 *r = (const u8 *)(uintptr_t)(s_scratch + HID_REPORT_OFF);
+        s_hid_x = rd16le(r + 1);
+        s_hid_y = rd16le(r + 3);
+        s_hid_buttons = r[0] & 7u;
+        i32 wheel = len >= 6 ? (i32)(i8)r[5] : 0;
+        s_hid_reports++;
+        s_hid_toggle ^= 1;
+        mouse_set_absolute(s_hid_x, s_hid_y, s_hid_buttons, wheel);
+    }
+    hid_arm();                              /* re-queue for the next report */
+    return ok ? 1 : 0;
+}
+
 void usb_print_status(void)
 {
     if (!s_have_ctrl) {
         kputs("usb: no UHCI controller\n");
         return;
     }
-    if (!s_ready) {
-        kputs("usb: UHCI controller present, no mass-storage device\n");
+    if (!s_ready && !s_hid_ready) {
+        kputs("usb: UHCI controller present, no device\n");
         return;
     }
-    kprintf("usb: mass storage %#x:%04x \"%s %s\", %llu sectors x %u B\n",
-            s_vid, s_pid, s_vendor, s_product,
-            (unsigned long long)s_sectors, (unsigned)s_sectsize);
+    if (s_ready) {
+        kprintf("usb: mass storage %#x:%04x \"%s %s\", %llu sectors x %u B\n",
+                s_vid, s_pid, s_vendor, s_product,
+                (unsigned long long)s_sectors, (unsigned)s_sectsize);
+    }
+    if (s_hid_ready) {
+        usb_hid_poll();
+        kprintf("usb: HID pointer %#x:%04x addr %u, %u report(s), "
+                "last x=%u y=%u buttons=%u\n",
+                s_hid_vid, s_hid_pid, s_hid_addr,
+                (unsigned)s_hid_reports, (unsigned)s_hid_x,
+                (unsigned)s_hid_y, (unsigned)s_hid_buttons);
+    }
 }
 
 /* ---- enumeration ----------------------------------------------------- */
 
-static int enumerate_port(u32 port_off)
+/* Enumerate whatever sits on one port and assign it `addr`.
+ * Returns a bitmask: 1 = mass storage ready, 2 = HID pointer ready. */
+static int enumerate_port(u32 port_off, u8 addr)
 {
     u8 *buf = (u8 *)(uintptr_t)s_scratch;
     u16 sc = reg_rd(port_off);
@@ -365,61 +423,104 @@ static int enumerate_port(u32 port_off)
     pit_sleep_ms(20);
 
     /* Default-address probe: learn the control endpoint packet size. */
-    if (get_desc(0, 8, 1, 0, buf, 8) != 0) return -1;
+    int rc0 = get_desc(0, 8, 1, 0, buf, 8);
+    if (rc0 != 0) return -1;
     u16 ep0max = buf[7];
     if (ep0max == 0 || ep0max > 64) ep0max = 8;
     s_ep0max = ep0max;
 
-    /* Assign address 1, then read the full device descriptor. */
-    if (usb_control(0, ep0max, 0x00, 5, 1, 0, NULL, 0) != 0) return -1;
-    s_addr = 1;
+    /* Assign our address, then read the full device descriptor. */
+    int rc1 = usb_control(0, ep0max, 0x00, 5, addr, 0, NULL, 0);
+    if (rc1 != 0) return -1;
     pit_sleep_ms(20);
-    if (get_desc(1, ep0max, 1, 0, buf, 18) != 0) return -1;
+    int rc2 = get_desc(addr, ep0max, 1, 0, buf, 18);
+    if (rc2 != 0) return -1;
     if (buf[0] != 18 || buf[1] != 1) return -1;
-    s_vid = rd16le(buf + 8);
-    s_pid = rd16le(buf + 10);
+    u16 dev_vid = rd16le(buf + 8);
+    u16 dev_pid = rd16le(buf + 10);
     s_devclass = buf[4];
 
     /* Configuration: header first, then the whole blob. */
-    if (get_desc(1, ep0max, 2, 0, buf, 9) != 0) return -1;
+    int rc3 = get_desc(addr, ep0max, 2, 0, buf, 9);
+    if (rc3 != 0) return -1;
     u32 total = rd16le(buf + 2);
     if (total < 9 || total > 3500) total = 9;
-    if (get_desc(1, ep0max, 2, 0, buf, (u16)total) != 0) return -1;
+    int rc4 = get_desc(addr, ep0max, 2, 0, buf, (u16)total);
+    if (rc4 != 0) return -1;
 
-    int is_mass = 0;
+    u16 vid = dev_vid;
+    u16 pid = dev_pid;
+    int is_mass = 0, is_hid = 0;
+    u8 m_in = 0, m_out = 0, h_ep = 0;
+    u16 m_inmax = 0, m_outmax = 0, h_max = 0;
     u32 off = buf[0];                   /* skip the config header itself */
     while (off + 2 <= total) {
         u8 dlen = buf[off];
         u8 dtype = buf[off + 1];
         if (dlen < 2) break;
         if (dtype == 4 && dlen >= 9) {          /* interface */
-            if (buf[off + 5] == 0x08 && buf[off + 6] == 0x06) is_mass = 1;
+            u8 cls = buf[off + 5];
+            u8 sub = buf[off + 6];
+            u8 proto = buf[off + 7];
+            if (cls == 0x08 && sub == 0x06) is_mass = 1;
+            /* Report-protocol HID pointer (e.g. QEMU usb-tablet:
+             * class 03, subclass 0, protocol 0). Boot-mouse devices
+             * (protocol 2) speak a different relative report and are
+             * left alone. */
+            if (cls == 0x03 && proto == 0) is_hid = 1;
         } else if (dtype == 5 && dlen >= 7) {   /* endpoint */
-            u8 addr = buf[off + 2];
+            u8 eaddr = buf[off + 2];
             u8 attr = buf[off + 3] & 3;
             u16 maxp = rd16le(buf + off + 4) & 0x7FF;
-            if (attr == 2 && maxp) {            /* bulk */
-                if (addr & 0x80) {
-                    s_bulk_in_ep = addr & 0x0F;
-                    s_bulk_in_max = maxp;
+            if (!maxp) continue;
+            if (attr == 2) {                    /* bulk */
+                if (eaddr & 0x80) {
+                    m_in = eaddr & 0x0F;
+                    m_inmax = maxp;
                 } else {
-                    s_bulk_out_ep = addr & 0x0F;
-                    s_bulk_out_max = maxp;
+                    m_out = eaddr & 0x0F;
+                    m_outmax = maxp;
                 }
+            } else if (attr == 3 && (eaddr & 0x80) && !h_ep) {
+                h_ep = eaddr & 0x0F;            /* interrupt IN */
+                h_max = maxp;
             }
         }
         off += dlen;
     }
-    if (!is_mass || !s_bulk_in_ep || !s_bulk_out_ep) return -1;
+    if ((!is_mass || !m_in || !m_out) && (!is_hid || !h_ep)) return 0;
 
-    if (usb_control(1, ep0max, 0x00, 9, buf[5], 0, NULL, 0) != 0)
-        return -1;                              /* SET_CONFIGURATION */
+    int rc5 = usb_control(addr, ep0max, 0x00, 9, buf[5], 0, NULL, 0);
+    if (rc5 != 0)
+        return 0;                               /* SET_CONFIGURATION */
 
-    s_in_toggle = 0;
-    s_out_toggle = 0;
-    s_tag = 0;
-    if (bot_setup() != 0) return -1;
-    return 1;
+    int found = 0;
+    if (is_mass && m_in && m_out) {
+        s_addr = addr;
+        s_vid = vid;
+        s_pid = pid;
+        s_bulk_in_ep = m_in;
+        s_bulk_in_max = m_inmax;
+        s_bulk_out_ep = m_out;
+        s_bulk_out_max = m_outmax;
+        s_in_toggle = 0;
+        s_out_toggle = 0;
+        s_tag = 0;
+        if (bot_setup() == 0) found |= 1;
+    }
+    if (is_hid && h_ep) {
+        s_hid_addr = addr;
+        s_hid_ep = h_ep;
+        s_hid_max = h_max > 64 ? 64 : h_max;
+        if (s_hid_max == 0) s_hid_max = 8;
+        s_hid_vid = vid;
+        s_hid_pid = pid;
+        s_hid_toggle = 0;
+        s_hid_ready = 1;
+        hid_arm();
+        found |= 2;
+    }
+    return found;
 }
 
 void usb_init(void)
@@ -449,9 +550,12 @@ void usb_init(void)
     memset((void *)(uintptr_t)s_td_page, 0, PAGE_SIZE);
     memset((void *)(uintptr_t)s_scratch, 0, PAGE_SIZE);
     s_qh = (volatile qh_t *)(uintptr_t)s_qh_page;
+    s_hid_qh = (volatile qh_t *)(uintptr_t)(s_qh_page + 16);
     s_td = (volatile td_t *)(uintptr_t)s_td_page;
     s_qh->hlink = LINK_T;
     s_qh->elink = LINK_T;
+    s_hid_qh->hlink = LINK_T;
+    s_hid_qh->elink = LINK_T;
     for (int i = 0; i < 1024; i++) {
         ((volatile u32 *)(uintptr_t)s_framelist)[i] =
             (u32)s_qh_page | LINK_QH;
@@ -472,14 +576,22 @@ void usb_init(void)
     while ((reg_rd(U_STS) & STS_HALTED) && pit_ticks() < deadline)
         cpu_relax();
 
-    int r = enumerate_port(U_PORTSC1);
-    if (r <= 0) r = enumerate_port(U_PORTSC2);
-    if (r > 0) {
+    int found = 0;
+    int r1 = enumerate_port(U_PORTSC1, 1);
+    if (r1 > 0) found |= r1;
+    int r2 = enumerate_port(U_PORTSC2, 2);
+    if (r2 > 0) found |= r2;
+
+    if (found & 1) {
         s_ready = 1;
         kprintf("usb: UHCI mass storage ready (IO %#x, %s %s, %llu sectors)\n",
                 s_io, s_vendor, s_product,
                 (unsigned long long)s_sectors);
-    } else {
-        kputs("usb: UHCI controller ready, no mass-storage device\n");
+    }
+    if (found & 2) {
+        kprintf("usb: HID pointer ready (addr %u)\n", s_hid_addr);
+    }
+    if (!found) {
+        kputs("usb: UHCI controller ready, no supported device\n");
     }
 }

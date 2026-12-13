@@ -269,6 +269,34 @@ void mouse_irq(void)
     }
 }
 
+void mouse_set_absolute(u32 raw_x, u32 raw_y, u32 nb, i32 wheel_delta)
+{
+    if (raw_x > 32767u) raw_x = 32767u;
+    if (raw_y > 32767u) raw_y = 32767u;
+    i32 nx = screen_w > 1 ? (i32)((u64)raw_x * (screen_w - 1) / 32767u) : 0;
+    i32 ny = screen_h > 1 ? (i32)((u64)raw_y * (screen_h - 1) / 32767u) : 0;
+    if (nx != cur_x || ny != cur_y) {
+        moves++;
+    }
+    cur_x = nx;
+    cur_y = ny;
+
+    nb &= 7u;
+    u32 changed = nb ^ buttons;
+    for (int i = 0; i < 3; i++) {
+        u32 bit = 1u << i;
+        if (changed & bit) {
+            if (nb & bit) {
+                presses[i]++;
+            } else {
+                releases[i]++;
+            }
+        }
+    }
+    buttons = nb;
+    wheel -= wheel_delta;
+}
+
 int mouse_present(void)   { return present; }
 i32 mouse_x(void)         { return cur_x; }
 i32 mouse_y(void)         { return cur_y; }
