@@ -501,6 +501,40 @@ sleep 0.3
 kill $QPID 2>/dev/null
 wait $QPID 2>/dev/null
 
+# Fourteenth boot: xHCI mass storage. A qemu-xhci controller carries
+# a usb-storage copy of the boot disk; the kernel's polled xHCI
+# driver enumerates it, configures the bulk endpoint pair, speaks
+# BOT over Normal TRBs, and userfs picks it as the snapshot store
+# (below NVMe/AHCI/EHCI, above UHCI-USB/ATA PIO), so write/savefs/
+# loadfs and the FAT32 volume round-trip through xHCI bulk here.
+LOG14=build/serial14.log
+XHCIIMG=build/xhci.img
+rm -f "$LOG14"
+cp "$IMG" "$XHCIIMG"
+qemu-system-x86_64 -machine pc -smp 1 -m 256M -device virtio-vga -no-reboot -no-shutdown \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -device qemu-xhci,id=xhci0 \
+  -drive file="$XHCIIMG",format=raw,if=none,id=xhcid0 \
+  -device usb-storage,bus=xhci0.0,port=1,drive=xhcid0 \
+  -display none -drive file="$IMG",format=raw,if=ide -boot c \
+  -serial file:"$LOG14" \
+  -monitor tcp:127.0.0.1:$PORT,server,nowait >/tmp/poternx-qemu14.out 2>&1 &
+QPID=$!
+sleep 8
+send_cmd "usb"
+send_cmd "write xhfile.txt from-xhci"
+send_cmd "savefs"
+send_cmd "loadfs"
+send_cmd "cat xhfile.txt"
+send_cmd "fatwrite xftest.txt xhci-fat-data"
+send_cmd "fatcat xftest.txt"
+send_cmd "fatrm xftest.txt"
+sleep 4
+python3 tools/monitor.py $PORT "quit" >/dev/null 2>&1
+sleep 0.3
+kill $QPID 2>/dev/null
+wait $QPID 2>/dev/null
+
 cp "$TCPLOG" build/tcpserv.log 2>/dev/null || true
 
 if [ ! -s "$LOG" ]; then
@@ -553,6 +587,10 @@ if [ ! -s "$LOG12" ]; then
 fi
 if [ ! -s "$LOG13" ]; then
   echo "FAIL: no serial output on xHCI HID boot"
+  exit 1
+fi
+if [ ! -s "$LOG14" ]; then
+  echo "FAIL: no serial output on xHCI storage boot"
   exit 1
 fi
 
@@ -737,6 +775,13 @@ expect "last x=16384 y=8192"          "xHCI HID absolute report" "$LOG13"
 expect "last key=40"                  "xHCI HID keyboard reports consumed" "$LOG13"
 expect "net     : PCI 1af4:"          "xHCI HID-typed shell command executes" "$LOG13"
 expect "ehci: no EHCI controller"     "xHCI-only boot has no EHCI" "$LOG13"
+expect "xhci: xHCI mass storage ready" "xHCI enumeration + BOT ready" "$LOG14"
+expect "xhci: mass storage"           "shell usb xHCI status" "$LOG14"
+expect "userfs restored from previous snapshot" "loadfs over xHCI" "$LOG14"
+expect "from-xhci"                    "xHCI write/save/loadfs round-trip" "$LOG14"
+expect "fatwrite: wrote 13 bytes to xftest.txt" "FAT write over xHCI disk" "$LOG14"
+expect "xhci-fat-datapoternx>"        "FAT cat over xHCI disk" "$LOG14"
+expect "fatrm: removed xftest.txt"    "FAT remove over xHCI disk" "$LOG14"
 if [ "$HAVE_UEFI" -eq 1 ]; then
 expect "firmware   : UEFI handoff"    "UEFI boot into kernel" "$LOG5"
 expect "acpi: S5 shutdown ready"      "UEFI RSDP handed to kernel" "$LOG5"

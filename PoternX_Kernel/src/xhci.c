@@ -58,6 +58,7 @@
 #define TT_DISABLE_SLOT 10u
 #define TT_ADDR_DEV     11u
 #define TT_CONFIG_EP    12u
+#define TT_RESET_EP     14u
 #define ET_TRANSFER     32u
 #define ET_CMD_COMPLETE 33u
 
@@ -72,7 +73,10 @@
 #define TRB_TD_SIZE(n)  (((u32)(n) & 0x1Fu) << 17)
 
 #define EP_TYPE_CTRL    4u
+#define EP_TYPE_BULK_OUT 2u
+#define EP_TYPE_BULK_IN  6u
 #define EP_TYPE_INT_IN  7u
+#define BOT_CHUNK_SECTORS 4u
 #define EP_TYPEF(t)     ((u32)(t) << 3)
 #define TRB_ISP         (1u << 2)
 #define MAX_SLOTS       32u
@@ -121,31 +125,63 @@ typedef struct {
     u32 speed;                          /* PORTSC speed code */
     u16 vid, pid;
     int is_kbd;
+    int is_mass;
     u8 epnum;                           /* interrupt-IN endpoint number */
     u8 epid;                            /* xHCI endpoint ID (2*n+1) */
     u8 interval;
     u16 epmax;                          /* EP0 max packet (control TDs) */
     u16 imax;                           /* interrupt-IN max packet */
+    u8 bulk_in_ep, bulk_out_ep;         /* BOT endpoint numbers */
+    u8 bulk_in_epid, bulk_out_epid;     /* 2*n+1 IN, 2*n OUT */
+    u16 bulk_in_max, bulk_out_max;
     ring_t ep0ring;
     ring_t intr_ring;
+    ring_t bulkin_ring;
+    ring_t bulkout_ring;
     int armed;                          /* interrupt TRB outstanding */
     int ep0_done;                       /* EP0 completion code, 0=pending */
     int intr_done;                      /* interrupt completion code, 0=pending */
+    int bulk_done;                      /* bulk completion code, 0=pending */
     u32 intr_residual;
+    u32 bulk_residual;
     u32 reports;
     u32 last_x, last_y, last_buttons;
+    int mass_ready;
+    u32 tag;
+    u64 sectors;
+    u32 sectsize;
+    char vendor[9];
+    char product[17];
     trb_t ep0_trbs[RING_N] __attribute__((aligned(64)));
     trb_t int_trbs[RING_N] __attribute__((aligned(64)));
+    trb_t bulkin_trbs[RING_N] __attribute__((aligned(64)));
+    trb_t bulkout_trbs[RING_N] __attribute__((aligned(64)));
     u8 dev_ctx[CTX_SIZE] __attribute__((aligned(64)));
     u8 in_ctx[CTX_SIZE] __attribute__((aligned(64)));
     u8 report[64] __attribute__((aligned(64)));
+    u8 bot[128] __attribute__((aligned(64)));   /* CBW +0, CSW +64 */
 } xdev_t;
+
+static xdev_t *s_mass;                  /* claimed BOT device, if any */
 
 static xdev_t *s_dev;
 static u8 *s_data;
 
 static u32 phys(const void *p) { return (u32)(uintptr_t)p; }
 static u16 rd16le(const u8 *p) { return (u16)p[0] | ((u16)p[1] << 8); }
+static u32 rd32be(const u8 *p)
+{
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+
+static void trim_copy(char *dst, const u8 *src, int n)
+{
+    int end = n;
+    while (end > 0 && (src[end - 1] == ' ' || src[end - 1] == 0)) end--;
+    int i = 0;
+    for (; i < end; i++) dst[i] = (char)src[i];
+    dst[i] = 0;
+}
 
 /* Zeroed heap block aligned to 64 bytes (ring/context/DCBAA
  * alignment). The few slack bytes before the aligned pointer are
@@ -230,6 +266,10 @@ static void poll_events(void)
                     } else if (epid == d->epid) {
                         d->intr_done = (int)ccode;
                         d->intr_residual = e->len & 0xFFFFFFu;
+                    } else if ((d->bulk_in_epid && epid == d->bulk_in_epid) ||
+                               (d->bulk_out_epid && epid == d->bulk_out_epid)) {
+                        d->bulk_done = (int)ccode;
+                        d->bulk_residual = e->len & 0xFFFFFFu;
                     }
                 }
             }
@@ -411,6 +451,201 @@ static int config_int_ep(xdev_t *d)
                : -1;
 }
 
+/* Configure the BOT bulk OUT+IN pair in one Configure Endpoint
+ * command (slot context present with the new last-context value,
+ * both endpoint add bits set). */
+static int config_bulk_eps(xdev_t *d)
+{
+    memset(d->in_ctx, 0, sizeof(d->in_ctx));
+    u8 *ic = d->in_ctx;
+    u32 in_epid = d->bulk_in_epid;
+    u32 out_epid = d->bulk_out_epid;
+    u32 last = in_epid > out_epid ? in_epid : out_epid;
+    ctx_put32(ic, 4, 1u | (1u << out_epid) | (1u << in_epid));
+    ctx_put32(ic + 32, SLOT_DEV_INFO,
+              (d->speed << 20) | (last << 27));
+
+    u8 *ep = ic + 32u * (out_epid + 1u);
+    ctx_put32(ep, EP_INFO, 0);
+    ctx_put32(ep, EP_INFO2,
+              EP_TYPEF(EP_TYPE_BULK_OUT) | (3u << 1) |
+              ((u32)d->bulk_out_max << 16));
+    ctx_put64(ep, EP_DEQ, (u64)phys(d->bulkout_trbs) | 1u);
+    ctx_put32(ep, EP_TXINFO, d->bulk_out_max);
+
+    ep = ic + 32u * (in_epid + 1u);
+    ctx_put32(ep, EP_INFO, 0);
+    ctx_put32(ep, EP_INFO2,
+              EP_TYPEF(EP_TYPE_BULK_IN) | (3u << 1) |
+              ((u32)d->bulk_in_max << 16));
+    ctx_put64(ep, EP_DEQ, (u64)phys(d->bulkin_trbs) | 1u);
+    ctx_put32(ep, EP_TXINFO, d->bulk_in_max);
+
+    return run_cmd(TT_CONFIG_EP, phys(ic), (u32)d->slot << 24, d->slot,
+                   NULL) == 1
+               ? 0
+               : -1;
+}
+
+/* ---- BOT mass storage ------------------------------------------------ */
+
+typedef struct {
+    u32 sig;
+    u32 tag;
+    u32 data_len;
+    u8 flags;
+    u8 lun;
+    u8 cmd_len;
+    u8 cmd[16];
+} PACKED cbw_t;
+
+typedef struct {
+    u32 sig;
+    u32 tag;
+    u32 residue;
+    u8 status;
+} PACKED csw_t;
+
+/* Recover a stalled/errored bulk endpoint: Reset Endpoint clears
+ * the halt in the host controller, CLEAR_FEATURE in the device. */
+static void ep_recover(xdev_t *d, u32 epid, u8 epaddr)
+{
+    run_cmd(TT_RESET_EP, 0,
+            ((u32)d->slot << 24) | (epid << 16), d->slot, NULL);
+    ctrl_xfer(d, 0x02, 1, 0, epaddr, NULL, 0);
+}
+
+/* One bulk stage through a Normal TRB. Success and short packet
+ * both count; anything else recovers the endpoint and fails. */
+static int bulk_stage(xdev_t *d, int dir_in, void *buf, u32 len)
+{
+    ring_t *r = dir_in ? &d->bulkin_ring : &d->bulkout_ring;
+    u32 epid = dir_in ? d->bulk_in_epid : d->bulk_out_epid;
+    u16 maxpkt = dir_in ? d->bulk_in_max : d->bulk_out_max;
+    u8 epaddr = (u8)((dir_in ? 0x80u : 0u) |
+                     (dir_in ? d->bulk_in_ep : d->bulk_out_ep));
+
+    d->bulk_done = 0;
+    ring_put(r, phys(buf), len | td_size_for(len, maxpkt),
+             TRB_TYPE(TT_NORMAL) | TRB_IOC | (dir_in ? TRB_DIR_IN : 0u));
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        db_ring(d->slot, epid);
+        u64 deadline = pit_ticks() + 200;
+        for (;;) {
+            poll_events();
+            if (d->bulk_done) {
+                int cc = d->bulk_done;
+                if (cc == 1 || cc == 13) return 0;  /* ok / short packet */
+                ep_recover(d, epid, epaddr);
+                return -1;
+            }
+            if (pit_ticks() >= deadline) break;
+            cpu_relax();
+        }
+    }
+    ep_recover(d, epid, epaddr);
+    return -1;
+}
+
+/* Run one SCSI command. Returns the CSW status (0 = ok) or <0. */
+static int scsi_cmd(xdev_t *d, const u8 *cdb, u8 cdb_len, void *data,
+                    u32 data_len, int dir_in)
+{
+    cbw_t *cbw = (cbw_t *)d->bot;
+    csw_t *csw = (csw_t *)(d->bot + 64);
+    memset(d->bot, 0, 128);
+
+    cbw->sig = 0x43425355u;                 /* USBC */
+    cbw->tag = ++d->tag;
+    cbw->data_len = data_len;
+    cbw->flags = dir_in ? 0x80 : 0x00;
+    cbw->lun = 0;
+    cbw->cmd_len = cdb_len;
+    for (u8 i = 0; i < cdb_len && i < 16; i++) cbw->cmd[i] = cdb[i];
+
+    int rc = bulk_stage(d, 0, d->bot, sizeof(cbw_t));
+    if (rc != 0) return rc;
+    if (data_len) {
+        rc = bulk_stage(d, dir_in, data, data_len);
+        if (rc != 0) return rc;
+    }
+    rc = bulk_stage(d, 1, d->bot + 64, sizeof(csw_t));
+    if (rc != 0) return rc;
+    if (csw->sig != 0x53425355u || csw->tag != d->tag) return -3;
+    if (csw->status != 0) {
+        ep_recover(d, d->bulk_in_epid, (u8)(0x80u | d->bulk_in_ep));
+        ep_recover(d, d->bulk_out_epid, d->bulk_out_ep);
+    }
+    return (int)csw->status;
+}
+
+static void scsi_wait_ready(xdev_t *d)
+{
+    u8 cdb[6] = { 0x00, 0, 0, 0, 0, 0 };    /* TEST UNIT READY */
+    for (int i = 0; i < 30; i++) {
+        if (scsi_cmd(d, cdb, 6, NULL, 0, 1) == 0) return;
+        pit_sleep_ms(100);
+    }
+}
+
+static int bot_setup(xdev_t *d)
+{
+    scsi_wait_ready(d);
+
+    u8 cdb[10];
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x12;                          /* INQUIRY */
+    cdb[4] = 36;
+    if (scsi_cmd(d, cdb, 6, s_data, 36, 1) != 0) return -1;
+    trim_copy(d->vendor, s_data + 8, 8);
+    trim_copy(d->product, s_data + 16, 16);
+
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x25;                          /* READ CAPACITY(10) */
+    if (scsi_cmd(d, cdb, 10, s_data, 8, 1) != 0) return -1;
+    d->sectors = (u64)rd32be(s_data) + 1;
+    d->sectsize = rd32be(s_data + 4);
+    if (d->sectsize != 512) return -1;
+    return 0;
+}
+
+static int bot_rw(xdev_t *d, u32 lba, u16 count, void *buf, int is_write)
+{
+    if (!d || !d->mass_ready) return -1;
+    if ((u64)lba + count > d->sectors) return -1;
+    while (count) {
+        u16 chunk = count > BOT_CHUNK_SECTORS ? BOT_CHUNK_SECTORS : count;
+        u8 cdb[10];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = is_write ? 0x2A : 0x28;    /* WRITE(10) / READ(10) */
+        cdb[2] = (u8)(lba >> 24);
+        cdb[3] = (u8)(lba >> 16);
+        cdb[4] = (u8)(lba >> 8);
+        cdb[5] = (u8)lba;
+        cdb[7] = (u8)(chunk >> 8);
+        cdb[8] = (u8)chunk;
+        int rc = scsi_cmd(d, cdb, 10, buf, (u32)chunk * 512u, !is_write);
+        if (rc != 0) return -1;
+        lba += chunk;
+        count = (u16)(count - chunk);
+        buf = (void *)((u8 *)buf + (uintptr_t)chunk * 512u);
+    }
+    return 0;
+}
+
+int xhci_available(void) { return s_mass && s_mass->mass_ready; }
+
+int xhci_read_sectors(u32 lba, u16 count, void *buf)
+{
+    return bot_rw(s_mass, lba, count, buf, 0);
+}
+
+int xhci_write_sectors(u32 lba, u16 count, const void *buf)
+{
+    return bot_rw(s_mass, lba, count, (void *)buf, 1);
+}
+
 /* (Re-)arm the interrupt-IN endpoint with one Normal TRB. */
 static void hid_rearm(xdev_t *d)
 {
@@ -497,6 +732,10 @@ static void enumerate_port(int port, u32 speed)
     d->ep0ring.cycle = 1;
     d->intr_ring.base = d->int_trbs;
     d->intr_ring.cycle = 1;
+    d->bulkin_ring.base = d->bulkin_trbs;
+    d->bulkin_ring.cycle = 1;
+    d->bulkout_ring.base = d->bulkout_trbs;
+    d->bulkout_ring.cycle = 1;
 
     int slot = -1;
     if (run_cmd(TT_ENABLE_SLOT, 0, 0, -1, &slot) != 1 || slot <= 0) return;
@@ -515,10 +754,12 @@ static void enumerate_port(int port, u32 speed)
     if (total < 9 || total > 4000) goto out_disable;
     if (get_desc(d, 2, 0, s_data, (u16)total) != 0) goto out_disable;
 
-    int is_ptr = 0, is_kbd = 0;
+    int is_ptr = 0, is_kbd = 0, is_mass = 0;
     u8 epnum = 0, interval = 0, kbd_iface = 0;
     u16 imax = 0;
-    int cur_ptr = 0, cur_kbd = 0;
+    u8 m_in = 0, m_out = 0;
+    u16 m_inmax = 0, m_outmax = 0;
+    int cur_ptr = 0, cur_kbd = 0, cur_mass = 0;
     u32 off = s_data[0];
     while (off + 2 <= total) {
         u8 dlen = s_data[off];
@@ -531,12 +772,23 @@ static void enumerate_port(int port, u32 speed)
             u8 proto = s_data[off + 7];
             cur_ptr = (cls == 0x03 && proto == 0);
             cur_kbd = (cls == 0x03 && sub == 0x01 && proto == 0x01);
+            cur_mass = (cls == 0x08 && sub == 0x06);
             if (cur_ptr) is_ptr = 1;
             if (cur_kbd) { is_kbd = 1; kbd_iface = ifnum; }
+            if (cur_mass) is_mass = 1;
         } else if (dtype == 5 && dlen >= 7) {   /* endpoint */
             u8 eaddr = s_data[off + 2];
             u8 attr = s_data[off + 3] & 3;
             u16 maxp = rd16le(s_data + off + 4) & 0x7FF;
+            if (attr == 2 && cur_mass && maxp) {          /* bulk */
+                if ((eaddr & 0x80) && !m_in) {
+                    m_in = eaddr & 0x0F;
+                    m_inmax = maxp;
+                } else if (!(eaddr & 0x80) && !m_out) {
+                    m_out = eaddr & 0x0F;
+                    m_outmax = maxp;
+                }
+            }
             if (attr == 3 && (eaddr & 0x80) && maxp) {
                 if (cur_ptr && !epnum) {
                     epnum = eaddr & 0x0F;
@@ -551,17 +803,42 @@ static void enumerate_port(int port, u32 speed)
         }
         off += dlen;
     }
-    if ((!is_ptr && !is_kbd) || !epnum) goto out_disable;
+    if (is_mass && m_in && m_out) {
+        /* claimed below, after SET_CONFIGURATION */
+    } else if ((!is_ptr && !is_kbd) || !epnum) {
+        goto out_disable;
+    }
 
     /* Only the first keyboard and first pointer are claimed. */
-    for (int i = 0; i < MAXDEV; i++) {
-        if (s_dev[i].used && &s_dev[i] != d &&
-            s_dev[i].is_kbd == is_kbd && s_dev[i].epnum) {
-            goto out_disable;
+    if (!is_mass) {
+        for (int i = 0; i < MAXDEV; i++) {
+            if (s_dev[i].used && &s_dev[i] != d &&
+                s_dev[i].is_kbd == is_kbd && s_dev[i].epnum) {
+                goto out_disable;
+            }
         }
     }
 
     if (ctrl_xfer(d, 0x00, 9, s_data[5], 0, NULL, 0) != 0) goto out_disable;
+
+    if (is_mass && m_in && m_out) {
+        if (s_mass) goto out_disable;   /* one BOT device, like EHCI */
+        d->is_mass = 1;
+        d->bulk_in_ep = m_in;
+        d->bulk_out_ep = m_out;
+        d->bulk_in_epid = (u8)(2u * m_in + 1u);
+        d->bulk_out_epid = (u8)(2u * m_out);
+        d->bulk_in_max = m_inmax;
+        d->bulk_out_max = m_outmax;
+        if (config_bulk_eps(d) != 0) goto out_disable;
+        if (bot_setup(d) != 0) goto out_disable;
+        d->mass_ready = 1;
+        s_mass = d;
+        kprintf("xhci: xHCI mass storage ready (slot %d, %s %s, %llu sectors)\n",
+                d->slot, d->vendor, d->product,
+                (unsigned long long)d->sectors);
+        return;
+    }
 
     d->is_kbd = is_kbd;
     d->epnum = epnum;
@@ -671,7 +948,15 @@ void xhci_print_status(void)
     int any = 0;
     for (int i = 0; i < MAXDEV; i++) {
         xdev_t *d = &s_dev[i];
-        if (!d->used || !d->epnum) continue;
+        if (!d->used) continue;
+        if (d->mass_ready) {
+            any = 1;
+            kprintf("xhci: mass storage %#x:%04x \"%s %s\", %llu sectors x %u B\n",
+                    (unsigned)d->vid, (unsigned)d->pid, d->vendor, d->product,
+                    (unsigned long long)d->sectors, (unsigned)d->sectsize);
+            continue;
+        }
+        if (!d->epnum) continue;
         any = 1;
         xhci_hid_poll();
         if (d->is_kbd) {
@@ -688,5 +973,5 @@ void xhci_print_status(void)
                     (unsigned)d->last_y, (unsigned)d->last_buttons);
         }
     }
-    if (!any) kputs("xhci: xHCI controller present, no HID device\n");
+    if (!any) kputs("xhci: xHCI controller present, no device\n");
 }

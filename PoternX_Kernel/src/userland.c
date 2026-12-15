@@ -7,6 +7,7 @@
 #include "nvme.h"
 #include "usb.h"
 #include "ehci.h"
+#include "xhci.h"
 #include "io.h"
 #include "pit.h"
 #include "idt.h"
@@ -794,13 +795,14 @@ void userfs_mark_dirty(void)
 }
 
 /* Snapshot disk access in priority order: NVMe DMA, AHCI DMA, EHCI,
- * UHCI, then legacy ATA PIO (the 128-sector chunking below suits all
- * of them; PIO caps a command at 255 sectors). */
+ * xHCI, UHCI, then legacy ATA PIO (the 128-sector chunking below
+ * suits all of them; PIO caps a command at 255 sectors). */
 static int disk_read_sectors(u32 lba, u16 count, void *buf)
 {
     if (nvme_available()) return nvme_read_sectors(lba, count, buf);
     if (ahci_available()) return ahci_read_sectors(lba, count, buf);
     if (ehci_available()) return ehci_read_sectors(lba, count, buf);
+    if (xhci_available()) return xhci_read_sectors(lba, count, buf);
     if (usb_available()) return usb_read_sectors(lba, count, buf);
     return ata_read_sectors(lba, count, buf);
 }
@@ -810,6 +812,7 @@ static int disk_write_sectors(u32 lba, u16 count, const void *buf)
     if (nvme_available()) return nvme_write_sectors(lba, count, buf);
     if (ahci_available()) return ahci_write_sectors(lba, count, buf);
     if (ehci_available()) return ehci_write_sectors(lba, count, buf);
+    if (xhci_available()) return xhci_write_sectors(lba, count, buf);
     if (usb_available()) return usb_write_sectors(lba, count, buf);
     return ata_write_sectors(lba, count, buf);
 }
