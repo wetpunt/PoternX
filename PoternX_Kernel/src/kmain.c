@@ -28,11 +28,13 @@
 #include "userland.h"
 #include "selftest.h"
 #include "version.h"
+#include "bootanim.h"
 
 pot_bootinfo_t *g_bootinfo;
 
 static void ok(const char *what)
 {
+    bootanim_tick();                 /* advance the splash between stages */
     kprintf_colored(VGA_LIGHT_GREEN, "[  ok  ] ");
     kprintf("%s\n", what);
 }
@@ -58,6 +60,10 @@ void kmain(pot_bootinfo_t *bi)
 
     console_init();
     console_clear();
+
+    /* splash first: boot messages still go to serial, never over the
+     * black logo/indicator screen; VBE/GOP and VGA text skip it. */
+    bootanim_begin();
     banner();
 
     if (!bi || bi->magic != POT_BOOT_MAGIC) {
@@ -156,6 +162,7 @@ void kmain(pot_bootinfo_t *bi)
     cpu_init();
     cpu_print_info();
     smp_init();
+    bootanim_tick();
 
     if (vnet_init()) {
         ok("virtio-net ready");
@@ -166,6 +173,18 @@ void kmain(pot_bootinfo_t *bi)
 
     selftest_quick();
     kputs("\n");
+    bootanim_tick();
+
+    /* Keep the splash up for at least one full 1.2 s indicator cycle
+     * even when the rest of boot is fast, then hand the framebuffer
+     * back to the console/desktop. */
+    {
+        u64 start = pit_ticks();
+        while (pit_ticks() - start < 120u) {
+            bootanim_tick();
+        }
+    }
+    bootanim_end();
 
     shell_run();
 }

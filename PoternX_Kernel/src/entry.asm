@@ -32,7 +32,9 @@ _start:
 section .bss
 align 16
 stack_bottom:
-    resb 32768
+    ; 31 KiB instead of 32: keeps the boot splash inside the fixed
+    ; 0x700-page OVMF allocation window at 0x100000.
+    resb 31744
 stack_top:
 
 section .note.GNU-stack noalloc noexec nowrite progbits

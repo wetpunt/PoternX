@@ -73,13 +73,19 @@ USER_HDRS      := $(USER_HDR_H) $(USER_HDR_I) $(USER_HDR_HEAP) \
                   $(USER_HDR_DNS) $(USER_HDR_HTTP) $(USER_HDR_ABI) $(USER_HDR_PROC) $(USERFS_HDR)
 
 .DEFAULT_GOAL := all
-.PHONY: all run run-uefi uefi test screenshot font verify clean
+.PHONY: all run run-uefi uefi test screenshot font logo verify clean
 
 # Regenerate the embedded Noto Sans bitmap from the installed TTF.  The
 # generated header is checked in, so normal builds do not need Pillow.
 font:
 	@python3 tools/mkfont.py /usr/share/fonts/truetype/noto/NotoSans-Regular.ttf \
 	    PoternX_Kernel/include/notofont.h
+
+# Regenerate the boot splash logo bitmap from logo.png. The header is
+# checked in and this uses only Python's standard library, so normal
+# builds never need the tool (and never need Pillow).
+logo:
+	@python3 tools/genlogo.py logo.png PoternX_Kernel/include/logo_rle.h
 
 all: $(IMG)
 

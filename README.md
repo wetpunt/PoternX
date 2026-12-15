@@ -253,8 +253,17 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
 - **Teal desktop.** GUI on VirtIO-GPU 2D or VBE, with the VGA text console as
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
-- **Verified offline.** `make test` reports 180 checks, 0 failures
-  (177 without OVMF, which skips the UEFI boot), and
+- **Boot splash.** Virtio-gpu boots start with a black screen, the PoternX logo
+  centred and a white loading indicator below it — a rotating arc with a
+  leading dot drawn after the published Material Design 3 expressive loading
+  indicator spec by Google (Apache-2.0); this is our own drawing code, not
+  copied Material assets, and is not affiliated with or endorsed by Google.
+  The boot log keeps going to serial while the splash is up, then the console
+  is restored for the desktop; VBE/GOP and VGA text skip the animation. The
+  logo bitmap is checked in (`PoternX_Kernel/include/logo_rle.h`); `make logo`
+  regenerates it from `logo.png` with a stdlib-only generator.
+- **Verified offline.** `make test` reports 181 checks, 0 failures
+  (178 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
   teal-GUI gate without internet access.
 
@@ -273,6 +282,7 @@ make run        # boot in QEMU (serial on stdio)
 make uefi       # build/poternx-uefi.img (GPT ESP with BOOTX64.EFI)
 make run-uefi   # boot the UEFI image under OVMF (needs the ovmf package)
 make test       # headless boot test, checks the serial log
+make logo       # regenerate the boot splash bitmap from logo.png (stdlib only)
 make verify     # clean build + offline test + visible GUI/HTTP check
 make screenshot # drive the shell over the monitor, save build/shot_*.png
 make clean

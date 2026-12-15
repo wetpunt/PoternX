@@ -606,6 +606,7 @@ expect() {
 }
 
 echo "PoternX boot test"
+expect "bootanim: splash up"         "boot splash on virtio-gpu" "$LOG"
 expect "PoternX Kernel v"            "banner printed"
 expect "magic 0x31544f50"            "boot info magic"
 expect "version 2, boot drive 0x80"  "boot info version and drive"
