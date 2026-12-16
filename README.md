@@ -254,14 +254,16 @@ PotLoader (MBR)  ->  PotLoader stage2  ->  PoternX Kernel (long mode)  ->  shell
   the last fallback; animations only run on the virtio-gpu backend — on
   VBE/GOP the desktop applies window changes immediately.
 - **Boot splash.** Virtio-gpu boots start with a black screen, the PoternX logo
-  centred and a white loading indicator below it — a rotating arc with a
-  leading dot drawn after the published Material Design 3 expressive loading
-  indicator spec by Google (Apache-2.0); this is our own drawing code, not
-  copied Material assets, and is not affiliated with or endorsed by Google.
-  The boot log keeps going to serial while the splash is up, then the console
-  is restored for the desktop; VBE/GOP and VGA text skip the animation. The
-  logo bitmap is checked in (`PoternX_Kernel/include/logo_rle.h`); `make logo`
-  regenerates it from `logo.png` with a stdlib-only generator.
+  centred and a white loading indicator below it — the morphing blob from
+  Google's Material Design 3 expressive loading indicator (Apache-2.0),
+  traced from reference frames supplied with the project, recoloured white
+  with the background removed, and redrawn from radius profiles by our own
+  polygon rasteriser; no reference image data is checked in, and this is not
+  affiliated with or endorsed by Google. The boot log keeps going to serial
+  while the splash is up, then the console is restored for the desktop;
+  VBE/GOP and VGA text skip the animation. The logo bitmap is checked in
+  (`PoternX_Kernel/include/logo_rle.h`); `make logo` regenerates it from
+  `logo.png` with a stdlib-only generator.
 - **Verified offline.** `make test` reports 181 checks, 0 failures
   (178 without OVMF, which skips the UEFI boot), and
   `tools/offline_verify.sh` passes the TAP/guestfwd HTTP/DNS and visible
