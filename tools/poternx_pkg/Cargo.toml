@@ -1,0 +1,12 @@
+[package]
+name = "poternx_pkg"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared PoternX GitHub package format, SHA-256, JSON/TOML and storage helpers"
+
+[features]
+default = []
+# Guest build inside PoternX: store files on the FAT volume through the
+# kernel's SYS_PXAL_VFS bridge instead of std::fs.
+poternx = []

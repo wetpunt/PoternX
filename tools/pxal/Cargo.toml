@@ -1,0 +1,13 @@
+[package]
+name = "pxal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PoternX App Installer (userland / host CLI)"
+
+[features]
+default = []
+poternx = ["poternx_pkg/poternx"]
+
+[dependencies]
+poternx_pkg = { path = "../poternx_pkg" }

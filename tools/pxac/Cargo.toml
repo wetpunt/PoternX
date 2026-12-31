@@ -1,0 +1,9 @@
+[package]
+name = "pxac"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PoternX App Creator: create, build and publish Rust apps for PoternX on GitHub"
+
+[dependencies]
+poternx_pkg = { path = "../poternx_pkg" }

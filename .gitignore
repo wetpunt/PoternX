@@ -1,0 +1,10 @@
+build/
+tools/target/
+__pycache__/
+*.pyc
+*.o
+*.elf
+*.img
+*.log
+*.ppm
+*.png
